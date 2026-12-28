@@ -291,6 +291,8 @@ class CameraPipeline:
         self.tracker = self._new_tracker()
         self.zone_staff: set[int] = set()  # IDs vistos numa zona de equipe
         self._tracker_since = datetime.now(timezone.utc)
+        # Saídas aguardando confirmação: {id: (prazo, horário da saída, confiança)}
+        self._leaving: dict[int, tuple[float, datetime, float]] = {}
 
     def is_staff(self, tid: int) -> bool:
         return int(tid) in self.zone_staff or self.staff.is_staff(tid)
@@ -320,8 +322,31 @@ class CameraPipeline:
             self.zones = [DwellTracker(z, size, self.cam.anchor) for z in self.cam.zones]
 
     def flush(self) -> None:
+        self._confirm_exits()
         for zone in self.zones:
             self._store_dwell(zone, zone.flush())
+
+    def _confirm_exits(self, now: float | None = None) -> None:
+        """Grava as saídas com o prazo vencido (todas, se now for None)."""
+        for tid, (deadline, when, conf) in list(self._leaving.items()):
+            if now is None or now >= deadline:
+                del self._leaving[tid]
+                self._record("out", tid, conf, when)
+
+    def _record(self, direction: str, tid: int, conf: float, when: datetime | None = None) -> None:
+        staff = self.is_staff(tid)
+        self.db.insert_event(self.cam.id, direction, tid, conf, when=when, is_staff=staff)
+        log.info("[%s] %s (id %d)%s", self.cam.id,
+                 "ENTRADA" if direction == "in" else "SAÍDA", tid,
+                 " - funcionário" if staff else "")
+
+    def _cross(self, direction: str, tid: int, conf: float, now: float) -> None:
+        if direction == "out" and self.counting.return_s and not self.is_staff(tid):
+            self._leaving[tid] = (now + self.counting.return_s, datetime.now(timezone.utc), conf)
+        elif direction == "in" and self._leaving.pop(tid, None):
+            log.info("[%s] id %d voltou logo: não conta saída nem nova entrada", self.cam.id, tid)
+        else:
+            self._record(direction, tid, conf)
 
     def _store_dwell(self, zone: DwellTracker, visits) -> None:
         for tid, duration, conf in visits:
@@ -353,11 +378,8 @@ class CameraPipeline:
                     self.db.mark_staff(self.cam.id, tid, self._tracker_since)
         if self.line:
             for direction, tid, conf in self.line.update(tracked, now):
-                staff = self.is_staff(tid)
-                self.db.insert_event(self.cam.id, direction, tid, conf, is_staff=staff)
-                log.info("[%s] %s (id %d)%s", self.cam.id,
-                         "ENTRADA" if direction == "in" else "SAÍDA", tid,
-                         " - funcionário" if staff else "")
+                self._cross(direction, tid, conf, now)
+        self._confirm_exits(now)
         return tracked
 
     def annotate(self, image, tracked: sv.Detections):

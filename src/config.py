@@ -77,6 +77,9 @@ class CountingConfig(Strict):
     # Acima de 0 descarta também o retorno rápido (saiu e voltou), desbalanceando a
     # contagem. A faixa morta e o min_frames já seguram a oscilação.
     cooldown_s: float = Field(0.0, ge=0)
+    # A saída só vale se o mesmo ID não voltar nesse prazo: quem fica junto da porta, ou é
+    # encoberto por um móvel, não vira uma saída seguida de nova entrada. 0 desliga.
+    return_s: float = Field(20.0, ge=0, le=300)
 
 
 class StaffConfig(Strict):

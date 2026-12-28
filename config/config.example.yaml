@@ -35,6 +35,7 @@ counting:
   dead_band: 0.02                # faixa morta em volta da linha (fração da altura)
   min_frames: 2                  # frames seguidos do outro lado para contar
   cooldown_s: 0                  # deixe 0: acima disso perde quem sai e volta logo
+  return_s: 20                  # saída só vale se a pessoa não voltar nesse prazo (s)
 
 staff:                           # funcionários não entram na contagem
   enabled: true

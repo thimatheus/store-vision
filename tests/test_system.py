@@ -506,3 +506,25 @@ def test_passersby_are_counted_per_hour():
     (zone,) = data["dwell"]
     assert zone["visits"] == 3 and zone["hourly"][5] == 2 and zone["hourly"][7] == 1
     assert data["hour_index"] == 7
+
+
+def test_quick_return_cancels_the_false_exit(tmp_path):
+    db = Database(tmp_path / "s.db")
+    cam = CameraConfig(id="entrada", url="x://y")
+    pipe = CameraPipeline(cam, CountingConfig(return_s=20), db)
+    rows = lambda: [r["evento"] for r in db.fetch_unsynced(10)]
+    pipe._cross("in", 72, 0.9, 0.0)
+    pipe._cross("out", 72, 0.9, 10.0)
+    pipe._confirm_exits(15.0)
+    pipe._cross("in", 72, 0.9, 18.0)          # voltou: nada a registrar
+    pipe._confirm_exits(100.0)
+    assert rows() == ["in"]
+    pipe._cross("out", 72, 0.9, 200.0)
+    pipe._confirm_exits(219.0)
+    assert rows() == ["in"]
+    pipe._confirm_exits(220.0)                # saiu de verdade
+    pipe._cross("in", 72, 0.9, 300.0)
+    assert rows() == ["in", "out", "in"]
+    pipe._cross("out", 72, 0.9, 310.0)
+    pipe.flush()                              # nada se perde ao encerrar
+    assert rows() == ["in", "out", "in", "out"]
