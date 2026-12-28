@@ -1,0 +1,17 @@
+services:
+  store-vision:
+    build: .
+    image: store-vision:latest
+    container_name: store-vision
+    restart: unless-stopped
+    network_mode: host          # acesso direto às câmeras; painel na porta do config
+    stop_grace_period: 20s
+    environment:
+      - STORE_VISION_API_TOKEN=${STORE_VISION_API_TOKEN:-}
+    volumes:
+      - ./config:/app/config
+      - ./data:/app/data
+      - ./models:/app/models
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }

@@ -1,0 +1,160 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>store-vision</title>
+<style>
+  :root { --bg:#f5f6f8; --card:#fff; --text:#1c2230; --muted:#667085; --ok:#12805c; --bad:#c0352b; --line:#e4e7ec; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#111318; --card:#1b1e25; --text:#e8eaf0; --muted:#98a2b3; --ok:#4ccf9a; --bad:#ff7a70; --line:#2b2f39; }
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; padding:20px; background:var(--bg); color:var(--text); font:15px/1.4 system-ui,Segoe UI,sans-serif; }
+  h1 { font-size:20px; margin:0 0 16px; } h2 { font-size:15px; margin:0 0 12px; }
+  .kpis { display:grid; gap:12px; grid-template-columns:repeat(auto-fit,minmax(180px,1fr)); }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:16px; margin-bottom:12px; }
+  .kpi b { display:block; font-size:34px; } .muted { color:var(--muted); font-size:13px; }
+  .scroll { overflow-x:auto; } table { width:100%; border-collapse:collapse; }
+  th,td { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); white-space:nowrap; }
+  .on { color:var(--ok); } .off { color:var(--bad); }
+  button { font:inherit; padding:4px 10px; border-radius:6px; border:1px solid var(--line); background:var(--bg); color:var(--text); cursor:pointer; }
+  #streams img { max-width:100%; border-radius:8px; margin-top:8px; }
+  #error { color:var(--bad); }
+</style>
+</head>
+<body>
+<h1>store-vision <span class="muted" id="store"></span></h1>
+<div id="error" role="alert"></div>
+<div class="kpis">
+  <div class="card kpi">Entradas de clientes<b id="in">–</b><span class="muted" id="staff"></span></div>
+  <div class="card kpi">Saídas de clientes<b id="out">–</b></div>
+  <div class="card kpi">Lotação estimada<b id="occ">–</b><button id="adjust">Corrigir</button></div>
+</div>
+<div class="card"><h2>Movimento por hora</h2><div style="height:260px"><canvas id="chart"></canvas></div></div>
+<div class="card scroll"><h2>Câmeras</h2>
+  <table><thead><tr><th>Câmera</th><th>Status</th><th>FPS (meta)</th><th>Inferência</th><th>Último frame</th><th>Reconexões</th><th>Pessoas</th></tr></thead>
+  <tbody id="cams"></tbody></table>
+</div>
+<div class="card scroll" id="zonecard" hidden><h2>Zonas</h2>
+  <table><thead><tr><th>Câmera / zona</th><th>Agora</th><th>Visitas hoje</th><th>Permanência média</th></tr></thead>
+  <tbody id="zones"></tbody></table>
+</div>
+<div class="card scroll" id="staffcard" hidden><h2>Equipe (atrás do caixa)</h2>
+  <table><thead><tr><th>Câmera / zona</th><th>Agora</th><th>Tempo ocupado hoje</th><th>Períodos</th><th>Maior período</th></tr></thead>
+  <tbody id="staffzones"></tbody></table>
+</div>
+<div class="card" id="streamcard" hidden><h2>Vídeo de diagnóstico <span class="muted">(gasta processador enquanto aberto)</span></h2>
+  <div id="buttons"></div><div id="streams"></div>
+</div>
+<div class="muted" id="sync"></div>
+<script src="/static/chart.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+let chart, occupancy = 0;
+function cell(row, text, cls) {
+  const td = row.insertCell(); td.textContent = text; if (cls) td.className = cls; return td;
+}
+function duration(s) {
+  s = Math.round(s);
+  if (s < 60) return s + ' s';
+  const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60);
+  return h ? `${h} h ${m} min` : `${m} min ${s % 60} s`;
+}
+function draw(hourly) {
+  const color = getComputedStyle(document.body).color;
+  const data = { labels: hourly.map(h => String(h.hour).padStart(2, '0') + 'h'), datasets: [
+    { label: 'Entradas', data: hourly.map(h => h.in), backgroundColor: '#3b82f6' },
+    { label: 'Saídas', data: hourly.map(h => h.out), backgroundColor: '#f59e0b' } ] };
+  if (chart) { chart.data = data; chart.update('none'); return; }
+  Chart.defaults.color = color;
+  chart = new Chart($('chart'), { type: 'bar', data, options: { maintainAspectRatio: false, animation: false,
+    scales: { y: { beginAtZero: true, ticks: { precision: 0 } } } } });
+}
+function setupStreams(cameras) {
+  if ($('buttons').childElementCount) return;
+  for (const c of cameras) {
+    const b = document.createElement('button'); b.textContent = c.name;
+    b.onclick = () => {
+      const old = document.getElementById('img-' + c.id);
+      if (old) { old.src = ''; old.remove(); return; }
+      const img = document.createElement('img');
+      img.id = 'img-' + c.id; img.alt = c.name; img.src = '/stream/' + c.id; $('streams').append(img);
+    };
+    $('buttons').append(b, ' ');
+  }
+}
+async function refresh() {
+  try {
+    const response = await fetch('/api/status');
+    if (!response.ok) throw new Error('HTTP ' + response.status);
+    const d = await response.json();
+    $('error').textContent = '';
+    if (d.agent && d.agent.stale) {
+      $('error').textContent = d.agent.seen_s == null ? 'O computador da loja ainda não enviou dados.'
+        : `O computador da loja não envia dados há ${duration(d.agent.seen_s)}. Os números podem estar incompletos.`;
+    }
+    period = (d.refresh_s || 3) * 1000;
+    $('store').textContent = d.store_id;
+    $('in').textContent = d.summary.entries;
+    $('out').textContent = d.summary.exits;
+    $('occ').textContent = occupancy = d.summary.occupancy;
+    $('staff').textContent = d.summary.staff_entries ? `+ ${d.summary.staff_entries} de funcionários (não contadas)` : '';
+    draw(d.summary.hourly);
+    $('cams').replaceChildren(); $('zones').replaceChildren(); $('staffzones').replaceChildren();
+    let zones = 0, staffZones = 0;
+    for (const c of d.cameras) {
+      const row = $('cams').insertRow();
+      cell(row, c.name + (c.calibrated ? '' : ' (sem calibração)'));
+      cell(row, c.online ? '● Online' : '● Offline', c.online ? 'on' : 'off');
+      cell(row, `${c.fps} (${c.target_fps})`);
+      cell(row, c.inference_ms == null ? '–' : c.inference_ms + ' ms');
+      cell(row, c.last_frame_age_s == null ? '–' : `há ${c.last_frame_age_s} s`);
+      cell(row, c.reconnects); cell(row, c.people);
+      for (const z of c.zones) {
+        if (z.staff) {
+          staffZones++;
+          const t = d.summary.staff_dwell.find(x => x.camera_id === c.id && x.zone_id === z.id)
+            || { total_s: 0, periods: 0, max_s: 0 };
+          const line = $('staffzones').insertRow();
+          cell(line, `${c.name} / ${z.name}`);
+          cell(line, z.count ? 'ocupado há ' + duration(z.current_s) : 'vazio');
+          cell(line, duration(t.total_s + z.current_s));
+          cell(line, t.periods + (z.current_s ? 1 : 0));
+          cell(line, duration(Math.max(t.max_s, z.current_s)));
+          continue;
+        }
+        zones++;
+        const s = d.summary.dwell.find(x => x.camera_id === c.id && x.zone_id === z.id);
+        const line = $('zones').insertRow();
+        cell(line, `${c.name} / ${z.name}`); cell(line, z.count);
+        cell(line, s ? s.visits : 0); cell(line, s ? s.avg_s + ' s' : '–');
+      }
+    }
+    $('zonecard').hidden = !zones;
+    $('staffcard').hidden = !staffZones;
+    $('streamcard').hidden = !d.debug_stream;
+    if (d.debug_stream) setupStreams(d.cameras);
+    const s = d.sync;
+    if (s) $('sync').textContent = !s.enabled ? `Sincronização desativada · ${s.pending} eventos guardados`
+      : `Sincronização: ${s.pending} pendentes` + (s.last_error ? ` · último erro: ${s.last_error}` : '');
+  } catch (e) {
+    $('error').textContent = 'Sem resposta do sistema (' + e.message + '). Os números abaixo podem estar desatualizados.';
+  }
+}
+$('adjust').onclick = async () => {
+  const value = Number.parseInt(prompt('Quantas pessoas há na loja agora?', occupancy), 10);
+  if (!Number.isInteger(value) || value < 0) return;
+  await fetch('/api/occupancy', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Store-Vision': '1' }, body: JSON.stringify({ value }) });
+  refresh();
+};
+let period = 3000;
+async function loop() {
+  if (!document.hidden) await refresh();   // aba escondida não consulta
+  setTimeout(loop, period);
+}
+refresh().then(() => setTimeout(loop, period));
+document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
+</script>
+</body>
+</html>

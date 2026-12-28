@@ -1,0 +1,374 @@
+import asyncio
+import json
+import shutil
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import httpx
+import numpy as np
+import pytest
+import supervision as sv
+
+from src.camera_stream import RTSPStreamReader, mask_url
+from src.config import (CameraConfig, CloudConfig, CountingConfig, LineConfig, StaffConfig, SyncConfig,
+                        ZoneConfig, load_config, save_geometry)
+from src.database import Database
+from src.processor import CameraPipeline, DwellTracker, LineCounter
+from src.sync_worker import CloudWorker, SyncWorker
+
+ROOT = Path(__file__).resolve().parents[1]
+SIZE = (640, 360)
+
+
+def person(x, y, tid=1):
+    return sv.Detections(xyxy=np.array([[x - 20, y - 100, x + 20, y]], dtype=float),
+                         confidence=np.array([0.9]), class_id=np.array([0]),
+                         tracker_id=np.array([tid]))
+
+
+def counter(start=(0.0, 0.5), end=(1.0, 0.5), inside=(0.5, 0.9), **kw):
+    return LineCounter(LineConfig(start=start, end=end, inside_point=inside), SIZE,
+                       "bottom_center", CountingConfig(**kw))
+
+
+def walk(c, ys, x=320, tid=1, t0=0.0):
+    events = []
+    for i, y in enumerate(ys):
+        events += c.update(person(x, y, tid), t0 + i * 0.2)
+    return [e[0] for e in events]
+
+
+@pytest.mark.parametrize("start,end", [((0, 0.5), (1, 0.5)), ((1, 0.5), (0, 0.5))])
+def test_direction_does_not_depend_on_click_order(start, end):
+    assert walk(counter(start, end), [130, 150, 170, 210, 230, 250]) == ["in"]
+    assert walk(counter(start, end), [250, 230, 210, 150, 130, 110]) == ["out"]
+
+
+def test_inside_on_the_other_side_inverts():
+    assert walk(counter(inside=(0.5, 0.1)), [130, 150, 170, 210, 230, 250]) == ["out"]
+
+
+def test_vertical_line():
+    c = counter(start=(0.5, 0), end=(0.5, 1), inside=(0.9, 0.5))
+    events = []
+    for i, x in enumerate([200, 250, 290, 350, 390, 430]):
+        events += c.update(person(x, 200), i * 0.2)
+    assert [e[0] for e in events] == ["in"]
+
+
+def test_loitering_on_the_line_counts_nothing():
+    assert walk(counter(), [150, 160, 176, 184, 177, 183, 178, 182, 179] * 3) == []
+
+
+def test_single_frame_jitter_is_ignored():
+    assert walk(counter(), [150, 150, 200, 150, 150, 200, 150, 150]) == []
+
+
+def test_cooldown_blocks_quick_return():
+    path = [150, 150, 150, 220, 220, 220, 150, 150, 150]
+    assert walk(counter(cooldown_s=10), path) == ["in"]
+    assert walk(counter(cooldown_s=0), path) == ["in", "out"]
+
+
+def test_crossing_outside_the_segment_is_ignored():
+    c = counter(start=(0.4, 0.5), end=(0.6, 0.5))
+    assert walk(c, [130, 150, 210, 230, 250], x=60) == []
+
+
+def test_dwell_tolerates_short_gap_and_drops_passersby():
+    zone = DwellTracker(ZoneConfig(id="q", points=[(0, 0), (1, 0), (1, 1), (0, 1)],
+                                   min_dwell_s=3, exit_grace_s=2), SIZE, "bottom_center")
+    done = []
+    for t in (0, 1, 2):
+        done += zone.update(person(320, 200), t)
+    done += zone.update(sv.Detections.empty(), 3)
+    done += zone.update(person(320, 200), 3.5)
+    done += zone.update(person(100, 200, tid=2), 3.6)
+    assert done == [] and zone.count == 1
+    done += zone.update(sv.Detections.empty(), 10)
+    assert [(t, d) for t, d, _ in done] == [(1, 3.5)]
+
+
+def test_occupancy_never_negative_and_manual_adjust(tmp_path):
+    db = Database(tmp_path / "s.db")
+    now = datetime(2026, 5, 10, 18, 0, tzinfo=timezone.utc)
+    for minutes, kind in [(50, "out"), (40, "in"), (30, "in"), (10, "in")]:
+        db.insert_event("porta", kind, 1, 0.9, when=now - timedelta(minutes=minutes))
+    db.set_occupancy(7, when=now - timedelta(minutes=20))
+    db.insert_event("porta", "in", 1, 0.9, when=now - timedelta(days=2))
+    s = db.day_summary("America/Sao_Paulo", "04:00", now=now)
+    assert (s["entries"], s["exits"], s["occupancy"]) == (3, 1, 8)
+    assert s["hourly"][10] == {"hour": 14, "in": 3, "out": 1}
+
+
+def test_purge_keeps_unsynced(tmp_path):
+    db = Database(tmp_path / "s.db")
+    old = datetime.now(timezone.utc) - timedelta(days=100)
+    a = db.insert_event("c", "in", 1, 0.5, when=old)
+    db.insert_event("c", "in", 2, 0.5, when=old)
+    db.mark_synced([{"event_uuid": a, "is_staff": 0}])
+    assert db.purge(90) == 1 and db.pending_count() == 1
+
+
+def test_sync_marks_only_after_200(tmp_path):
+    db = Database(tmp_path / "s.db")
+    for i in range(5):
+        db.insert_event("c", "in", i, 0.5)
+    received, status = [], [500, 201, 200, 200, 200]
+
+    def handler(request):
+        assert request.headers["authorization"] == "Bearer t"
+        code = status.pop(0)
+        if code == 200:
+            received.extend(json.loads(request.content)["events"])
+        return httpx.Response(code)
+
+    worker = SyncWorker(SyncConfig(enabled=True, url="http://x/e", token="t", batch_size=2, format="events"),
+                        "loja", db, 90, transport=httpx.MockTransport(handler))
+
+    async def go():
+        async with worker._client() as client:
+            for _ in range(2):
+                with pytest.raises(RuntimeError):
+                    await worker.send_batch(client)
+            assert db.pending_count() == 5
+            while await worker.send_batch(client):
+                pass
+
+    asyncio.run(go())
+    assert db.pending_count() == 0 and [e["track_id"] for e in received] == [0, 1, 2, 3, 4]
+
+
+def test_save_geometry_keeps_comments_and_validates(tmp_path):
+    path = tmp_path / "config.yaml"
+    shutil.copy(ROOT / "config" / "config.example.yaml", path)
+    line = {"start": [0.1, 0.5], "end": [0.9, 0.5], "inside_point": [0.5, 0.8]}
+    save_geometry(path, "porta", line=line)
+    save_geometry(path, "caixa", zone={"id": "fila", "points": [[0, 0], [1, 0], [1, 1]]})
+    save_geometry(path, "caixa", zone={"id": "vitrine", "points": [[0, 0], [1, 0], [1, 1]]})
+    cfg = load_config(path)
+    assert cfg.cameras[0].line.inside_point == (0.5, 0.8)
+    assert [z.id for z in cfg.cameras[1].zones] == ["fila", "vitrine"]
+    text = path.read_text(encoding="utf-8")
+    assert "# reserve este IP no roteador" in text and "${STORE_VISION_API_TOKEN}" in text
+    before = text
+    with pytest.raises(Exception):
+        save_geometry(path, "porta", line={**line, "inside_point": [0.5, 0.5]})
+    assert path.read_text(encoding="utf-8") == before
+
+
+def test_password_is_escaped_and_masked():
+    url = CameraConfig(id="a", ip="10.0.0.1", password="p@ss:#1/x").source
+    assert url.startswith("rtsp://admin:p%40ss%3A%231%2Fx@10.0.0.1:554/")
+    assert url.endswith("channel=1&subtype=1") and "p%40" not in mask_url(url)
+
+
+class FakeCapture:
+    opened = 0
+
+    def __init__(self, url):
+        FakeCapture.opened += 1
+        self.n, self.index = 0, FakeCapture.opened
+
+    def isOpened(self):
+        return True
+
+    def read(self):
+        time.sleep(0.02)
+        self.n += 1
+        if self.index == 1 and self.n > 3:
+            return False, None          # queda de sinal
+        if self.index == 2 and self.n > 3:
+            time.sleep(2)               # read() travado
+            return False, None
+        return True, np.zeros((2, 2, 3))
+
+    def release(self):
+        pass
+
+
+def test_reader_reconnects_after_failure_and_stall():
+    FakeCapture.opened = 0
+    reader = RTSPStreamReader("t", "rtsp://x", FakeCapture, stall_timeout=0.5,
+                              backoff_initial=0.05).start()
+    time.sleep(1.6)
+    status = reader.status()
+    reader.stop()
+    assert FakeCapture.opened >= 3 and status["online"] and status["reconnects"] >= 2
+
+
+def test_pipeline_end_to_end_with_tracker(tmp_path):
+    db = Database(tmp_path / "s.db")
+    cam = CameraConfig(id="porta", url="x://y", line=LineConfig(
+        start=(0, 0.6), end=(1, 0.6), inside_point=(0.5, 0.9)))
+    pipe = CameraPipeline(cam, CountingConfig(), db)
+    for i, y in enumerate(range(150, 331, 12)):
+        det = person(320, y)
+        det.tracker_id = None
+        pipe.process(det, SIZE, i * 0.2)
+    assert [e["evento"] for e in db.fetch_unsynced(10)] == ["in"]
+
+
+def test_calibration_window_saves_line_and_zone(tmp_path, monkeypatch):
+    """Cliques e teclas simulados na janela do calibrate.py."""
+    import cv2
+    from tools import calibrate
+
+    path = tmp_path / "config.yaml"
+    shutil.copy(ROOT / "config" / "config.example.yaml", path)
+    mouse = {}
+    click = lambda x, y: lambda: mouse["cb"](cv2.EVENT_LBUTTONDOWN, x, y, 0, None)
+    # A imagem 640x360 é exibida em 1280x720.
+    script = [click(128, 432), click(1152, 432), click(640, 648), "s",
+              "z", click(256, 144), click(1024, 144), click(640, 700), "s", "q"]
+
+    def wait_key(_):
+        while script:
+            step = script.pop(0)
+            if isinstance(step, str):
+                return ord(step)
+            step()
+        return ord("q")
+
+    monkeypatch.setattr(cv2, "namedWindow", lambda *a: None)
+    monkeypatch.setattr(cv2, "setMouseCallback", lambda _, cb: mouse.update(cb=cb))
+    monkeypatch.setattr(cv2, "imshow", lambda *a: None)
+    monkeypatch.setattr(cv2, "waitKey", wait_key)
+    monkeypatch.setattr(cv2, "getWindowProperty", lambda *a: 1)
+    monkeypatch.setattr(cv2, "destroyAllWindows", lambda: None)
+    monkeypatch.setattr("builtins.input", lambda _: "fila do caixa")
+
+    calibrate.run_window(np.zeros((360, 640, 3), np.uint8), path, "porta")
+    cam = load_config(path).cameras[0]
+    assert cam.line.start == (0.1, 0.6) and cam.line.inside_point == (0.5, 0.9)
+    assert cam.zones[0].id == "fila-do-caixa" and len(cam.zones[0].points) == 3
+
+
+def bgr(h, s, v):
+    import cv2
+    return cv2.cvtColor(np.uint8([[[h, s, v]]]), cv2.COLOR_HSV2BGR)[0, 0]
+
+
+@pytest.mark.parametrize("color,staff", [
+    (bgr(140, 180, 150), True),    # roxo
+    (bgr(135, 70, 200), True),     # lilás
+    (bgr(110, 180, 150), False),   # azul
+    (bgr(170, 180, 180), False),   # rosa/vermelho
+    (bgr(0, 0, 90), False),        # cinza
+])
+def test_uniform_color_marks_staff_and_excludes_from_totals(tmp_path, color, staff):
+    db = Database(tmp_path / "s.db")
+    cam = CameraConfig(id="porta", url="x://y", line=LineConfig(
+        start=(0, 0.6), end=(1, 0.6), inside_point=(0.5, 0.9)))
+    pipe = CameraPipeline(cam, CountingConfig(), db, StaffConfig(enabled=True))
+    for i, y in enumerate(range(150, 331, 12)):
+        image = np.full((360, 640, 3), 170, np.uint8)
+        image[y - 100:y, 300:340] = color
+        image[y - 75:y - 65, 305:335] = 255     # escrita branca na frente
+        det = person(320, y)
+        det.tracker_id = None
+        pipe.process(det, SIZE, i * 0.2, image)
+    assert db.fetch_unsynced(9)[0]["is_staff"] == int(staff)
+    summary = db.day_summary("America/Sao_Paulo", "04:00")
+    assert (summary["entries"], summary["staff_entries"]) == ((0, 1) if staff else (1, 0))
+
+
+def test_webhook_totals_are_idempotent_and_survive_failures(tmp_path):
+    db = Database(tmp_path / "s.db")
+    at = lambda h, m: datetime(2026, 5, 10, h, m, tzinfo=timezone.utc)
+    for when, kind, is_staff in [(at(17, 5), "in", False), (at(17, 50), "in", False),
+                                 (at(17, 55), "in", True), (at(18, 1), "out", False)]:
+        db.insert_event("porta", kind, 1, 0.9, when=when, is_staff=is_staff)
+    bodies, status = [], [503]
+    offline = []
+
+    def handler(request):
+        bodies.append(json.loads(request.content))
+        return httpx.Response(status.pop(0) if status else 200)
+
+    worker = SyncWorker(SyncConfig(enabled=True, url="http://x/w"), "loja", db, 90,
+                        transport=httpx.MockTransport(handler), offline_cameras=lambda: offline)
+
+    async def go():
+        async with worker._client() as client:
+            with pytest.raises(RuntimeError):
+                await worker.send_totals(client, at(18, 2))
+            assert db.pending_count() == 4
+            assert await worker.send_totals(client, at(18, 2)) == 4
+            assert await worker.send_totals(client, at(18, 3)) == 0   # nada novo
+            assert len(bodies) == 2
+            db.insert_event("porta", "in", 2, 0.9, when=at(17, 59))
+            await worker.send_totals(client, at(18, 4))
+            offline.append("porta")
+            await worker.send_totals(client, at(18, 5))             # câmera caiu: avisa
+
+    asyncio.run(go())
+    assert [(p["inicio"], p["entrantes"], p["saidas"]) for p in bodies[1]["periodos"]] == [
+        ("2026-05-10T14:00:00-03:00", 2, 0), ("2026-05-10T15:00:00-03:00", 0, 1)]
+    assert [p["entrantes"] for p in bodies[2]["periodos"]] == [3]      # total, não incremento
+    assert bodies[3]["cameras_offline"] == ["porta"]
+
+
+def test_default_counts_a_quick_return():
+    c = counter()
+    assert walk(c, [250, 250, 250, 120, 120, 120, 250, 250, 250]) == ["out", "in"]
+
+
+def test_staff_zone_measures_presence_and_reclassifies_track(tmp_path):
+    db = Database(tmp_path / "s.db")
+    cam = CameraConfig(id="porta", url="x://y",
+                       line=LineConfig(start=(0, 0.6), end=(1, 0.6), inside_point=(0.5, 0.9)),
+                       zones=[ZoneConfig(id="caixa", staff=True, anchor="center", min_dwell_s=5,
+                                         exit_grace_s=10,
+                                         points=[(0, 0.6), (1, 0.6), (1, 1), (0, 1)])])
+    pipe = CameraPipeline(cam, CountingConfig(), db)
+    path = list(range(150, 331, 12)) + [350] * 60          # entra e fica atrás do balcão
+    t = 0.0
+    for y in path:
+        det = person(320, y)
+        det.tracker_id = None
+        pipe.process(det, SIZE, t)
+        t += 0.2
+    zone = pipe.zones[0]
+    assert zone.current_s > 5 and pipe.is_staff(1)
+    summary = db.day_summary("America/Sao_Paulo", "04:00")
+    assert (summary["entries"], summary["staff_entries"]) == (0, 1)   # corrigido depois
+    for _ in range(70):
+        pipe.process(sv.Detections.empty(), SIZE, t)
+        t += 0.2
+    period = db.day_summary("America/Sao_Paulo", "04:00")["staff_dwell"][0]
+    assert period["periods"] == 1 and period["total_s"] >= 10
+
+
+def test_mark_staff_resends_totals(tmp_path):
+    db = Database(tmp_path / "s.db")
+    before = datetime.now(timezone.utc) - timedelta(minutes=1)
+    uid = db.insert_event("porta", "in", 3, 0.9)
+    db.mark_synced([{"event_uuid": uid, "is_staff": 0}])
+    assert db.mark_staff("porta", 3, before) == 1 and db.pending_count() == 1
+
+
+def test_cloud_push_sends_changes_and_resends_reclassified(tmp_path):
+    db = Database(tmp_path / "s.db")
+    db.insert_event("porta", "in", 1, 0.9)
+    cameras = [{"id": "porta", "online": True, "zones": []}]
+    bodies, status = [], [500]
+
+    def handler(request):
+        bodies.append(json.loads(request.content))
+        return httpx.Response(status.pop(0) if status else 200)
+
+    worker = CloudWorker(CloudConfig(enabled=True, url="https://x.app/", token="t"), "loja", db,
+                         lambda: cameras, transport=httpx.MockTransport(handler))
+    with worker.client() as client:
+        with pytest.raises(RuntimeError):
+            worker.push(client)
+        assert worker.push(client) == 1
+        assert worker.push(client) == 0 and len(bodies) == 2      # nada mudou
+        db.mark_staff("porta", 1, datetime.now(timezone.utc) - timedelta(minutes=1))
+        assert worker.push(client) == 1 and bodies[-1]["events"][0]["is_staff"] == 1
+        cameras[0]["online"] = False
+        worker.push(client)
+        assert bodies[-1]["cameras"][0]["online"] is False and len(bodies) == 4
+    assert db.pending_count() == 1                                 # webhook é independente

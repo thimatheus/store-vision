@@ -1,0 +1,458 @@
+"""YOLO11n + ByteTrack + LineZone/PolygonZone, com um único thread de inferência."""
+from __future__ import annotations
+
+import logging
+import threading
+import time
+import warnings
+from collections import deque
+from dataclasses import dataclass
+from datetime import datetime, timezone
+
+import cv2
+import numpy as np
+import supervision as sv
+
+from .config import CameraConfig, CountingConfig, LineConfig, StaffConfig, ZoneConfig
+
+log = logging.getLogger(__name__)
+
+# O ByteTrack está marcado como obsoleto; a versão do supervision está fixada.
+warnings.filterwarnings("ignore", message=".*ByteTrack.*")
+warnings.filterwarnings("ignore", message=".*2-dimensional vectors.*")
+
+ANCHORS = {"bottom_center": sv.Position.BOTTOM_CENTER, "center": sv.Position.CENTER}
+GAP_RESET_S = 4.0  # sem frames por mais que isso, as trilhas antigas não valem mais
+
+
+class LineCounter:
+    """sv.LineZone com anti-oscilação.
+
+    Só chega ao LineZone a detecção que está fora da faixa morta e do mesmo
+    lado há min_frames seguidos. Assim, ficar parado em cima da linha ou um
+    frame "piscando" para o outro lado não conta. (O minimum_crossing_threshold
+    do próprio LineZone não cobre o segundo caso: conta a volta do piscar.)
+    """
+
+    def __init__(self, line: LineConfig, size: tuple[int, int], anchor: str,
+                 cfg: CountingConfig):
+        width, height = size
+        scale = np.array([width, height], dtype=float)
+        self.a = np.array(line.start) * scale
+        self.b = np.array(line.end) * scale
+        inside = np.array(line.inside_point) * scale
+        self.anchor = ANCHORS[anchor]
+        self.band_px = cfg.dead_band * height
+        self.cooldown_s = cfg.cooldown_s
+        self.min_frames = cfg.min_frames
+        unit = (self.b - self.a) / np.linalg.norm(self.b - self.a)
+        self.normal = np.array([-unit[1], unit[0]])
+        if np.dot(inside - self.a, self.normal) < 0:
+            self.normal = -self.normal  # normal sempre aponta para dentro da loja
+        if not self._entry_is_in(self.a, self.b):
+            self.a, self.b = self.b, self.a
+        self.zone = self._make_zone(self.a, self.b)
+        self._side: dict[int, tuple[bool, int]] = {}  # id -> (lado, frames seguidos)
+        self._last_count: dict[int, float] = {}
+        self._last_seen: dict[int, float] = {}
+
+    def _make_zone(self, a, b):
+        return sv.LineZone(start=sv.Point(*a), end=sv.Point(*b),
+                           triggering_anchors=[self.anchor])
+
+    def _entry_is_in(self, a, b) -> bool:
+        """Descobre a convenção de direção do LineZone com um cruzamento de teste."""
+        probe = self._make_zone(a, b)
+        middle = (a + b) / 2
+        for point, expect in ((middle - self.normal * 20, False), (middle + self.normal * 20, True)):
+            x, y = point
+            det = sv.Detections(xyxy=np.array([[x - 1, y - 1, x + 1, y]], dtype=float),
+                                tracker_id=np.array([1]), class_id=np.array([0]))
+            if self.anchor == sv.Position.CENTER:
+                det.xyxy = np.array([[x - 1, y - 1, x + 1, y + 1]], dtype=float)
+            crossed_in, _ = probe.trigger(det)
+            if expect:
+                return bool(crossed_in[0])
+        return False
+
+    def update(self, detections: sv.Detections, now: float) -> list[tuple[str, int, float]]:
+        """Retorna [(direção, track_id, confiança)] dos cruzamentos deste frame."""
+        events: list[tuple[str, int, float]] = []
+        if len(detections) and detections.tracker_id is not None:
+            points = detections.get_anchors_coordinates(self.anchor)
+            distance = (points - self.a) @ self.normal
+            confirmed = np.zeros(len(detections), dtype=bool)
+            for i, tid in enumerate(detections.tracker_id):
+                tid = int(tid)
+                self._last_seen[tid] = now
+                if abs(distance[i]) <= self.band_px:
+                    continue
+                side = bool(distance[i] > 0)
+                previous, streak = self._side.get(tid, (side, 0))
+                streak = streak + 1 if previous == side else 1
+                self._side[tid] = (side, streak)
+                confirmed[i] = streak >= self.min_frames
+            visible = detections[confirmed]
+            if len(visible):
+                crossed_in, crossed_out = self.zone.trigger(visible)
+                for i, tid in enumerate(visible.tracker_id):
+                    if not (crossed_in[i] or crossed_out[i]):
+                        continue
+                    tid = int(tid)
+                    if now - self._last_count.get(tid, -1e9) < self.cooldown_s:
+                        continue
+                    self._last_count[tid] = now
+                    conf = float(visible.confidence[i]) if visible.confidence is not None else 0.0
+                    events.append(("in" if crossed_in[i] else "out", tid, conf))
+        self._prune(now)
+        return events
+
+    def _prune(self, now: float) -> None:
+        # O LineZone guarda histórico por ID para sempre; limpar para rodar 24/7.
+        old = {t for t, seen in self._last_seen.items() if now - seen > 60}
+        if not old:
+            return
+        for key in [k for k in self.zone.crossing_state_history if k[0] in old]:
+            del self.zone.crossing_state_history[key]
+        for tid in old:
+            self._last_seen.pop(tid, None)
+            self._last_count.pop(tid, None)
+            self._side.pop(tid, None)
+
+
+@dataclass
+class _Visit:
+    entered: float
+    last_inside: float
+    confidence: float
+
+
+class DwellTracker:
+    """Ocupação de um polígono e tempo de permanência por pessoa."""
+
+    def __init__(self, zone: ZoneConfig, size: tuple[int, int], anchor: str):
+        self.cfg = zone
+        self.polygon = (np.array(zone.points) * np.array(size)).astype(np.int32)
+        self.zone = sv.PolygonZone(polygon=self.polygon,
+                                   triggering_anchors=[ANCHORS[zone.anchor or anchor]])
+        self._visits: dict[int, _Visit] = {}
+        # Zona de equipe mede o tempo com alguém presente, mesmo que o ID troque.
+        self._session: tuple[int, _Visit] | None = None
+        self.count = 0
+
+    def update(self, detections: sv.Detections, now: float) -> list[tuple[int, float, float]]:
+        """Retorna [(track_id, duração_s, confiança)] das visitas encerradas."""
+        inside = np.zeros(0, dtype=bool)
+        if len(detections) and detections.tracker_id is not None:
+            inside = self.zone.trigger(detections)
+        self.count = int(inside.sum())
+        for i in np.flatnonzero(inside):
+            tid = int(detections.tracker_id[i])
+            conf = float(detections.confidence[i]) if detections.confidence is not None else 0.0
+            visit = self._visits.get(tid)
+            if visit is None:
+                self._visits[tid] = _Visit(now, now, conf)
+            else:
+                visit.last_inside = now
+                visit.confidence = max(visit.confidence, conf)
+            if self.cfg.staff:
+                if self._session is None:
+                    self._session = (tid, _Visit(now, now, conf))
+                self._session[1].last_inside = now
+        closed = self._close(lambda v: now - v.last_inside > self.cfg.exit_grace_s)
+        if not self.cfg.staff:
+            return closed
+        session = self._session
+        if session and now - session[1].last_inside > self.cfg.exit_grace_s:
+            return self._end_session()
+        return []
+
+    def flush(self) -> list[tuple[int, float, float]]:
+        self.count = 0
+        closed = self._close(lambda v: True)
+        return self._end_session() if self.cfg.staff else closed
+
+    def _end_session(self) -> list[tuple[int, float, float]]:
+        if self._session is None:
+            return []
+        (tid, visit), self._session = self._session, None
+        duration = visit.last_inside - visit.entered
+        return [(tid, duration, visit.confidence)] if duration >= self.cfg.min_dwell_s else []
+
+    @property
+    def current_s(self) -> float:
+        visit = self._session[1] if self._session else None
+        return visit.last_inside - visit.entered if visit else 0.0
+
+    def settled(self) -> list[int]:
+        """IDs que já ficaram na zona o bastante."""
+        return [t for t, v in self._visits.items()
+                if v.last_inside - v.entered >= self.cfg.min_dwell_s]
+
+    def _close(self, predicate) -> list[tuple[int, float, float]]:
+        done = [t for t, v in self._visits.items() if predicate(v)]
+        result = []
+        for tid in done:
+            visit = self._visits.pop(tid)
+            duration = visit.last_inside - visit.entered
+            if duration >= self.cfg.min_dwell_s:
+                result.append((tid, duration, visit.confidence))
+        return result
+
+
+def torso(image, box):
+    """Meio superior da caixa da pessoa; None se for pequeno demais."""
+    x1, y1, x2, y2 = box
+    w, h = x2 - x1, y2 - y1
+    height, width = image.shape[:2]
+    left, right = max(0, int(x1 + 0.25 * w)), min(width, int(x2 - 0.25 * w))
+    top, bottom = max(0, int(y1 + 0.18 * h)), min(height, int(y1 + 0.55 * h))
+    if right - left < 4 or bottom - top < 4:
+        return None
+    return image[top:bottom, left:right]
+
+
+def uniform_fraction(image, box, cfg: StaffConfig) -> float | None:
+    """Fração do tronco na cor do uniforme."""
+    crop = torso(image, box)
+    if crop is None:
+        return None
+    hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+    mask = cv2.inRange(hsv, (cfg.hue_min, cfg.sat_min, cfg.val_min), (cfg.hue_max, 255, 255))
+    return float(np.count_nonzero(mask)) / mask.size
+
+
+class StaffClassifier:
+    """Decide por trilha, usando a mediana dos últimos frames (um frame só engana)."""
+
+    def __init__(self, cfg: StaffConfig):
+        self.cfg = cfg
+        self._scores: dict[int, deque[float]] = {}
+        self._seen: dict[int, float] = {}
+
+    def update(self, image, detections: sv.Detections, now: float) -> None:
+        if not self.cfg.enabled or image is None or detections.tracker_id is None:
+            return
+        for box, tid in zip(detections.xyxy, detections.tracker_id):
+            score = uniform_fraction(image, box, self.cfg)
+            if score is None:
+                continue
+            self._scores.setdefault(int(tid), deque(maxlen=25)).append(score)
+            self._seen[int(tid)] = now
+        for tid in [t for t, seen in self._seen.items() if now - seen > 60]:
+            del self._seen[tid], self._scores[tid]
+
+    def score(self, tid: int) -> float:
+        scores = self._scores.get(int(tid))
+        return float(np.median(scores)) if scores else 0.0
+
+    def is_staff(self, tid: int) -> bool:
+        return self.cfg.enabled and self.score(tid) >= self.cfg.min_fraction
+
+
+class CameraPipeline:
+    """Estado de rastreamento e contagem de uma câmera."""
+
+    def __init__(self, cam: CameraConfig, counting: CountingConfig, database,
+                 staff: StaffConfig | None = None):
+        self.cam = cam
+        self.staff_cfg = staff or StaffConfig()
+        self.staff = StaffClassifier(self.staff_cfg)
+        self.counting = counting
+        self.db = database
+        self.size: tuple[int, int] | None = None
+        self.line: LineCounter | None = None
+        self.zones: list[DwellTracker] = []
+        self._last_frame_at: float | None = None
+        self.tracker = self._new_tracker()
+        self.zone_staff: set[int] = set()  # IDs vistos numa zona de equipe
+        self._tracker_since = datetime.now(timezone.utc)
+
+    def is_staff(self, tid: int) -> bool:
+        return int(tid) in self.zone_staff or self.staff.is_staff(tid)
+
+    def _new_tracker(self) -> sv.ByteTrack:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            return sv.ByteTrack(
+                track_activation_threshold=0.3,
+                lost_track_buffer=60,          # ~2 s (o ByteTrack normaliza por 30 fps)
+                minimum_matching_threshold=0.9,  # permissivo: a 5 fps a pessoa anda mais
+                frame_rate=self.cam.target_fps,
+            )
+
+    def _reset(self, size: tuple[int, int] | None) -> None:
+        self.flush()
+        self.tracker = self._new_tracker()
+        self.staff = StaffClassifier(self.staff_cfg)  # ids recomeçam com o rastreador
+        self.zone_staff = set()
+        self._tracker_since = datetime.now(timezone.utc)
+        self.size = size
+        self.line = None
+        self.zones = []
+        if size:
+            if self.cam.line:
+                self.line = LineCounter(self.cam.line, size, self.cam.anchor, self.counting)
+            self.zones = [DwellTracker(z, size, self.cam.anchor) for z in self.cam.zones]
+
+    def flush(self) -> None:
+        for zone in self.zones:
+            self._store_dwell(zone, zone.flush())
+
+    def _store_dwell(self, zone: DwellTracker, visits) -> None:
+        for tid, duration, conf in visits:
+            self.db.insert_event(self.cam.id, "zone_dwell", tid, conf,
+                                 zone_id=zone.cfg.id, duration_s=duration,
+                                 is_staff=zone.cfg.staff or self.is_staff(tid))
+
+    def process(self, detections: sv.Detections, size: tuple[int, int], now: float,
+                image=None) -> sv.Detections:
+        gap = self._last_frame_at is not None and now - self._last_frame_at > GAP_RESET_S
+        if size != self.size or gap:
+            self._reset(size)
+        self._last_frame_at = now
+        tracked = self.tracker.update_with_detections(detections)
+        self.staff.update(image, tracked, now)
+        # Zonas antes da linha: quem está na zona de equipe já cruza como funcionário.
+        for zone in self.zones:
+            self._store_dwell(zone, zone.update(tracked, now))
+            if zone.cfg.staff:
+                for tid in set(zone.settled()) - self.zone_staff:
+                    self.zone_staff.add(tid)
+                    self.db.mark_staff(self.cam.id, tid, self._tracker_since)
+        if self.line:
+            for direction, tid, conf in self.line.update(tracked, now):
+                staff = self.is_staff(tid)
+                self.db.insert_event(self.cam.id, direction, tid, conf, is_staff=staff)
+                log.info("[%s] %s (id %d)%s", self.cam.id,
+                         "ENTRADA" if direction == "in" else "SAÍDA", tid,
+                         " - funcionário" if staff else "")
+        return tracked
+
+    def annotate(self, image, tracked: sv.Detections):
+        frame = image.copy()
+        if self.line:
+            a, b = self.line.a.astype(int), self.line.b.astype(int)
+            cv2.line(frame, tuple(a), tuple(b), (0, 255, 255), 2)
+            middle = (self.line.a + self.line.b) / 2
+            tip = (middle + self.line.normal * 40).astype(int)
+            cv2.arrowedLine(frame, tuple(middle.astype(int)), tuple(tip), (0, 255, 0), 2)
+            cv2.putText(frame, "ENTRADA", tuple(tip), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 1)
+        for zone in self.zones:
+            cv2.polylines(frame, [zone.polygon], True, (255, 160, 0), 2)
+            cv2.putText(frame, f"{zone.cfg.id}: {zone.count}", tuple(zone.polygon[0]),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 160, 0), 2)
+        for i, box in enumerate(tracked.xyxy):
+            x1, y1, x2, y2 = box.astype(int)
+            cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 200, 0), 2)
+            if tracked.tracker_id is not None:
+                label = f"#{tracked.tracker_id[i]}"
+                tid = tracked.tracker_id[i]
+                if self.staff_cfg.enabled:  # ajuda a calibrar a cor do uniforme
+                    label += f" {self.staff.score(tid):.0%}"
+                label += " equipe" if self.is_staff(tid) else ""
+                cv2.putText(frame, label, (x1, max(12, y1 - 4)),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 200, 0), 1)
+        return frame
+
+
+class _CameraState:
+    def __init__(self, reader, pipeline: CameraPipeline):
+        self.reader = reader
+        self.pipeline = pipeline
+        self.last_run = 0.0
+        self.last_seq = 0
+        self.runs: deque[float] = deque(maxlen=30)
+        self.inference_ms: float | None = None
+        self.people = 0
+        self.jpeg: bytes | None = None
+        self.viewer_until = 0.0
+
+
+class Processor(threading.Thread):
+    """Divide um único modelo entre as câmeras, respeitando target_fps e prioridade."""
+
+    def __init__(self, detector, pipelines, readers, debug_stream: bool = False):
+        super().__init__(name="processor", daemon=True)
+        self.detector = detector
+        self.debug_stream = debug_stream
+        self.cameras = {p.cam.id: _CameraState(readers[p.cam.id], p) for p in pipelines}
+        self.stop_event = threading.Event()
+        self.heartbeat = time.monotonic()
+
+    def run(self) -> None:
+        while not self.stop_event.is_set():
+            self.heartbeat = time.monotonic()
+            try:
+                if not self.step():
+                    self.stop_event.wait(0.005)
+            except Exception:
+                log.exception("erro no processamento; continuando")
+                self.stop_event.wait(1.0)
+        for state in self.cameras.values():
+            state.pipeline.flush()
+
+    def _next_camera(self, now: float):
+        best, best_score, best_frame = None, 0.0, None
+        for state in self.cameras.values():
+            cam = state.pipeline.cam
+            lateness = (now - state.last_run) * cam.target_fps
+            if lateness < 0.97:
+                continue
+            frame = state.reader.latest()
+            if frame is None or frame.seq == state.last_seq or now - frame.timestamp > 2.0:
+                continue
+            # Prioridade pesa, mas o atraso acumulado impede que alguma fique sem vez.
+            score = cam.priority * min(lateness, 50.0)
+            if score > best_score:
+                best, best_score, best_frame = state, score, frame
+        return best, best_frame
+
+    def step(self) -> bool:
+        now = time.monotonic()
+        state, frame = self._next_camera(now)
+        if state is None:
+            return False
+        state.last_run, state.last_seq = now, frame.seq
+        detections = self.detector.detect(frame.image)
+        elapsed = (time.monotonic() - now) * 1000
+        state.inference_ms = elapsed if state.inference_ms is None \
+            else 0.9 * state.inference_ms + 0.1 * elapsed
+        height, width = frame.image.shape[:2]
+        tracked = state.pipeline.process(detections, (width, height), frame.timestamp,
+                                         frame.image)
+        state.people = len(tracked)
+        state.runs.append(time.monotonic())
+        # Desenhar e comprimir só enquanto alguém está olhando.
+        if self.debug_stream and time.monotonic() < state.viewer_until:
+            ok, buf = cv2.imencode(".jpg", state.pipeline.annotate(frame.image, tracked),
+                                   [cv2.IMWRITE_JPEG_QUALITY, 70])
+            if ok:
+                state.jpeg = buf.tobytes()
+        return True
+
+    def watch(self, camera_id: str) -> bytes | None:
+        state = self.cameras[camera_id]
+        state.viewer_until = time.monotonic() + 3.0
+        return state.jpeg
+
+    def status(self) -> list[dict]:
+        result = []
+        for cam_id, state in self.cameras.items():
+            runs = list(state.runs)
+            fps = 0.0
+            if len(runs) > 1 and time.monotonic() - runs[-1] < 5:
+                fps = (len(runs) - 1) / (runs[-1] - runs[0])
+            cam = state.pipeline.cam
+            online = state.reader.status()["online"]
+            result.append({
+                "id": cam_id, "name": cam.name or cam_id, **state.reader.status(),
+                "fps": round(fps, 1), "target_fps": cam.target_fps,
+                "inference_ms": None if state.inference_ms is None else round(state.inference_ms),
+                "people": state.people if online else 0,
+                "calibrated": bool(cam.line or cam.zones),
+                "zones": [{"id": z.cfg.id, "name": z.cfg.name or z.cfg.id,
+                           "staff": z.cfg.staff, "current_s": round(z.current_s) if online else 0,
+                           "count": z.count if online else 0} for z in state.pipeline.zones],
+            })
+        return result

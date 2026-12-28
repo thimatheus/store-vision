@@ -1,0 +1,191 @@
+"""Envio ao webhook. Um evento só vira synced=1 depois de HTTP 200.
+
+format=totals: envia o total de clientes de cada hora que mudou. O destino grava
+por cima (loja + início), então reenvios não duplicam nada.
+format=events: envia os eventos brutos em lote.
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import threading
+import time
+from datetime import datetime, timedelta, timezone
+from typing import Callable
+from zoneinfo import ZoneInfo
+
+import httpx
+
+from .config import CloudConfig, SyncConfig
+from .database import from_iso
+
+log = logging.getLogger(__name__)
+
+
+class SyncWorker(threading.Thread):
+    def __init__(self, cfg: SyncConfig, store_id: str, database, retention_days: int,
+                 transport: httpx.AsyncBaseTransport | None = None,
+                 tz: str = "America/Sao_Paulo",
+                 offline_cameras: Callable[[], list[str]] = lambda: []):
+        super().__init__(name="sync", daemon=True)
+        self.cfg = cfg
+        self.store_id = store_id
+        self.db = database
+        self.retention_days = retention_days
+        self._transport = transport
+        self._stop_requested = threading.Event()
+        self.last_success: float | None = None
+        self.last_error: str | None = None
+        self.tz = ZoneInfo(tz)
+        self.offline_cameras = offline_cameras
+        self._last_post = float("-inf")
+        self._last_offline: list[str] = []
+
+    def stop(self) -> None:
+        self._stop_requested.set()
+
+    def run(self) -> None:
+        asyncio.run(self._main())
+
+    def _client(self) -> httpx.AsyncClient:
+        headers = {"Authorization": f"Bearer {self.cfg.token}"} if self.cfg.token else {}
+        return httpx.AsyncClient(timeout=self.cfg.timeout_s, headers=headers,
+                                 transport=self._transport)
+
+    async def _post(self, client: httpx.AsyncClient, body: dict) -> None:
+        response = await client.post(self.cfg.url, json=body)
+        if response.status_code != 200:
+            raise RuntimeError(f"HTTP {response.status_code}")
+        self._last_post = time.monotonic()
+        self.last_success, self.last_error = time.time(), None
+
+    async def send_totals(self, client: httpx.AsyncClient,
+                          now: datetime | None = None) -> int:
+        """Envia as horas alteradas (ou um sinal de vida). Devolve quantos eventos confirmou."""
+        now = now or datetime.now(timezone.utc)
+        events = self.db.fetch_unsynced(self.cfg.batch_size)
+        offline = sorted(self.offline_cameras())
+        # Sinal de vida: distingue "ninguém entrou" de "sistema ou câmera parados".
+        due = (time.monotonic() - self._last_post >= self.cfg.heartbeat_s
+               or offline != self._last_offline)
+        if not events and not due:
+            return 0
+        moments = [from_iso(e["timestamp"]) for e in events] + ([now] if due else [])
+        hours = sorted({m.replace(minute=0, second=0, microsecond=0) for m in moments})
+        periods = []
+        for start in hours:
+            end = start + timedelta(hours=1)
+            entries, exits = self.db.period_totals(start, end)
+            periods.append({"inicio": start.astimezone(self.tz).isoformat(),
+                            "fim": end.astimezone(self.tz).isoformat(),
+                            "entrantes": entries, "saidas": exits})
+        await self._post(client, {
+            "store_id": self.store_id, "gerado_em": now.astimezone(self.tz).isoformat(),
+            "cameras_offline": offline, "periodos": periods})
+        self._last_offline = offline
+        self.db.mark_synced(events)
+        return len(events)
+
+    async def send_batch(self, client: httpx.AsyncClient) -> int:
+        """Envia um lote; devolve quantos foram confirmados. Lança exceção se falhar."""
+        events = self.db.fetch_unsynced(self.cfg.batch_size)
+        if not events:
+            return 0
+        await self._post(client, {"store_id": self.store_id, "events": events})
+        self.db.mark_synced(events)
+        return len(events)
+
+    async def _sleep(self, seconds: float) -> None:
+        end = time.monotonic() + seconds
+        while not self._stop_requested.is_set() and time.monotonic() < end:
+            await asyncio.sleep(min(0.25, seconds))
+
+    async def _main(self) -> None:
+        failures = 0
+        next_purge = 0.0
+        async with self._client() as client:
+            # Dá tempo de as câmeras conectarem antes de anunciar alguma como offline.
+            await self._sleep(min(self.cfg.interval_s, 15))
+            while not self._stop_requested.is_set():
+                wait = self.cfg.interval_s
+                try:
+                    if time.monotonic() >= next_purge:
+                        next_purge = time.monotonic() + 3600
+                        self.db.purge(self.retention_days)
+                    if self.cfg.enabled:
+                        send = self.send_totals if self.cfg.format == "totals" else self.send_batch
+                        sent = await send(client)
+                        failures = 0
+                        if sent == self.cfg.batch_size:
+                            wait = 0.05  # há fila acumulada: esvaziar
+                except Exception as exc:
+                    failures += 1
+                    self.last_error = f"{type(exc).__name__}: {exc}"[:200]
+                    wait = min(self.cfg.interval_s * 2 ** min(failures, 6), 300)
+                    log.warning("sincronização falhou (%s); nova tentativa em %.0fs",
+                                self.last_error, wait)
+                await self._sleep(wait)
+
+
+class CloudWorker(threading.Thread):
+    """Sobe os eventos e a saúde das câmeras para o painel na nuvem.
+
+    Envia só quando algo muda (e um sinal de vida a cada heartbeat_s), para caber
+    nos limites de um plano de hospedagem pequeno.
+    """
+
+    def __init__(self, cfg: CloudConfig, store_id: str, database,
+                 camera_status: Callable[[], list[dict]],
+                 transport: httpx.BaseTransport | None = None):
+        super().__init__(name="cloud", daemon=True)
+        self.cfg = cfg
+        self.store_id = store_id
+        self.db = database
+        self.camera_status = camera_status
+        self._transport = transport
+        self._stop_requested = threading.Event()
+        self._last_post = float("-inf")
+        self._last_shape: list | None = None
+
+    def stop(self) -> None:
+        self._stop_requested.set()
+
+    def client(self) -> httpx.Client:
+        return httpx.Client(timeout=self.cfg.timeout_s, transport=self._transport,
+                            headers={"Authorization": f"Bearer {self.cfg.token}"})
+
+    def push(self, client: httpx.Client) -> int:
+        """Devolve quantos eventos foram confirmados. Lança exceção se falhar."""
+        events = self.db.fetch_cloud_unsynced(500)
+        cameras = self.camera_status()
+        # O que muda o que se vê no painel: câmera caiu/voltou, caixa ocupado/vazio.
+        shape = [(c["id"], c["online"], [bool(z["count"]) for z in c["zones"]]) for c in cameras]
+        if (not events and shape == self._last_shape
+                and time.monotonic() - self._last_post < self.cfg.heartbeat_s):
+            return 0
+        response = client.post(self.cfg.url.rstrip("/") + "/api/ingest", json={
+            "store_id": self.store_id, "heartbeat_s": self.cfg.heartbeat_s,
+            "events": events, "cameras": cameras})
+        if response.status_code != 200:
+            raise RuntimeError(f"HTTP {response.status_code}")
+        self.db.mark_synced(events, "cloud_synced")
+        self._last_post, self._last_shape = time.monotonic(), shape
+        return len(events)
+
+    def run(self) -> None:
+        failures = 0
+        # Dá tempo de as câmeras conectarem.
+        self._stop_requested.wait(min(self.cfg.interval_s, 15))
+        with self.client() as client:
+            while not self._stop_requested.is_set():
+                wait = self.cfg.interval_s
+                try:
+                    if self.push(client) == 500:
+                        wait = 0.1  # histórico acumulado
+                    failures = 0
+                except Exception as exc:
+                    failures += 1
+                    wait = min(self.cfg.interval_s * 2 ** min(failures, 6), 300)
+                    log.warning("envio à nuvem falhou (%s: %s); nova tentativa em %.0fs",
+                                type(exc).__name__, str(exc)[:150], wait)
+                self._stop_requested.wait(wait)

@@ -1,0 +1,10 @@
+*
+!main.py
+!requirements.txt
+!src/
+!src/**
+!tools/
+!tools/**
+**/__pycache__
+!cloud/
+!cloud/**

@@ -1,0 +1,10 @@
+data/
+models/
+.venv/
+config/config.yaml
+__pycache__/
+.pytest_cache/
+.vercel/
+.env*
+*.db
+*.pt

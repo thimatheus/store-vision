@@ -1,0 +1,186 @@
+"""Painel na Vercel: recebe os eventos da loja e mostra os números. Nenhuma imagem sobe.
+
+Variáveis de ambiente: DATABASE_URL (Postgres), INGEST_TOKEN, DASHBOARD_PASSWORD,
+opcionais DASHBOARD_USER, STORE_TIMEZONE, DAILY_RESET_TIME.
+"""
+from __future__ import annotations
+
+import base64
+import json
+import os
+import secrets
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Literal
+
+import psycopg
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse, Response
+from psycopg.rows import dict_row
+from pydantic import BaseModel, Field
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from summary import business_day_start, from_iso, summarize, to_iso  # noqa: E402
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS events (
+    event_uuid TEXT PRIMARY KEY,
+    store_id   TEXT NOT NULL,
+    timestamp  TEXT NOT NULL,
+    camera_id  TEXT NOT NULL,
+    evento     TEXT NOT NULL,
+    track_id   INTEGER NOT NULL,
+    confianca  REAL NOT NULL,
+    zone_id    TEXT,
+    duration_s REAL,
+    is_staff   INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_events_ts ON events(timestamp);
+CREATE TABLE IF NOT EXISTS adjustments (timestamp TEXT NOT NULL, occupancy INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS agent (
+    id INTEGER PRIMARY KEY, store_id TEXT NOT NULL, seen TEXT NOT NULL,
+    heartbeat_s REAL NOT NULL, cameras TEXT NOT NULL
+);
+"""
+
+app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+_schema_ready = False
+
+
+def database():
+    global _schema_ready
+    url = os.environ.get("DATABASE_URL") or os.environ.get("POSTGRES_URL")
+    if not url:
+        raise HTTPException(500, "DATABASE_URL não configurada")
+    conn = psycopg.connect(url, row_factory=dict_row, connect_timeout=10,
+                           prepare_threshold=None)  # compatível com pooler
+    if not _schema_ready:
+        conn.execute(SCHEMA)
+        conn.commit()
+        _schema_ready = True
+    return conn
+
+
+def _equal(a: str, b: str) -> bool:
+    return secrets.compare_digest(a.encode(), b.encode())
+
+
+@app.middleware("http")
+async def auth(request: Request, call_next):
+    path = request.url.path
+    if path == "/healthz":
+        return await call_next(request)
+    header = request.headers.get("authorization", "")
+    if path == "/api/ingest":
+        token = os.environ.get("INGEST_TOKEN", "")
+        if len(token) < 16 or not _equal(header, f"Bearer {token}"):
+            return Response(status_code=401)
+    else:
+        password = os.environ.get("DASHBOARD_PASSWORD", "")
+        if len(password) < 8:  # sem senha, nada é exposto na internet
+            return Response("Defina DASHBOARD_PASSWORD (8+ caracteres).", status_code=503)
+        user = os.environ.get("DASHBOARD_USER", "admin")
+        expected = base64.b64encode(f"{user}:{password}".encode()).decode()
+        if not _equal(header, f"Basic {expected}"):
+            return Response(status_code=401,
+                            headers={"WWW-Authenticate": 'Basic realm="store-vision"'})
+    return await call_next(request)
+
+
+class Event(BaseModel):
+    event_uuid: str = Field(max_length=64)
+    timestamp: str = Field(pattern=r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}Z$")
+    camera_id: str = Field(max_length=64)
+    evento: Literal["in", "out", "zone_dwell"]
+    track_id: int
+    confianca: float
+    zone_id: str | None = Field(None, max_length=64)
+    duration_s: float | None = None
+    is_staff: int = 0
+
+
+class Ingest(BaseModel):
+    store_id: str = Field(max_length=64)
+    heartbeat_s: float = 600
+    events: list[Event] = Field(default=[], max_length=1000)
+    cameras: list[dict] = Field(default=[], max_length=32)
+
+
+@app.post("/api/ingest")
+def ingest(body: Ingest):
+    with database() as conn:
+        with conn.cursor() as cur:
+            if body.events:
+                # Reenvio não duplica; só a marca de funcionário pode mudar depois.
+                cur.executemany(
+                    "INSERT INTO events (event_uuid, store_id, timestamp, camera_id, evento,"
+                    " track_id, confianca, zone_id, duration_s, is_staff)"
+                    " VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)"
+                    " ON CONFLICT (event_uuid) DO UPDATE SET is_staff = EXCLUDED.is_staff",
+                    [(e.event_uuid, body.store_id, e.timestamp, e.camera_id, e.evento,
+                      e.track_id, e.confianca, e.zone_id, e.duration_s, e.is_staff)
+                     for e in body.events])
+            cur.execute(
+                "INSERT INTO agent (id, store_id, seen, heartbeat_s, cameras)"
+                " VALUES (1,%s,%s,%s,%s) ON CONFLICT (id) DO UPDATE SET store_id=EXCLUDED.store_id,"
+                " seen=EXCLUDED.seen, heartbeat_s=EXCLUDED.heartbeat_s, cameras=EXCLUDED.cameras",
+                (body.store_id, to_iso(datetime.now(timezone.utc)), body.heartbeat_s,
+                 json.dumps(body.cameras)))
+    return {"ok": True, "received": len(body.events)}
+
+
+@app.get("/api/status")
+def status():
+    tz = os.environ.get("STORE_TIMEZONE", "America/Sao_Paulo")
+    now = datetime.now(timezone.utc)
+    start = business_day_start(now, tz, os.environ.get("DAILY_RESET_TIME", "04:00"))
+    since = (to_iso(start),)
+    with database() as conn:
+        events = conn.execute("SELECT * FROM events WHERE timestamp >= %s", since).fetchall()
+        adjustments = conn.execute(
+            "SELECT * FROM adjustments WHERE timestamp >= %s", since).fetchall()
+        agent = conn.execute("SELECT * FROM agent WHERE id=1").fetchone()
+    cameras, seen_s, stale = [], None, True
+    if agent:
+        seen_s = round((now - from_iso(agent["seen"])).total_seconds())
+        stale = seen_s > agent["heartbeat_s"] * 2 + 60
+        cameras = json.loads(agent["cameras"])
+        if stale:  # informação velha não pode aparecer como "online"
+            for camera in cameras:
+                camera.update(online=False, fps=0, people=0)
+    return {"store_id": agent["store_id"] if agent else "sem dados ainda",
+            "debug_stream": False, "refresh_s": 30, "cameras": cameras,
+            "summary": summarize(events, adjustments, tz, start),
+            "agent": {"seen_s": seen_s, "stale": stale}}
+
+
+class Occupancy(BaseModel):
+    value: int = Field(ge=0, le=10000)
+
+
+@app.post("/api/occupancy")
+def occupancy(body: Occupancy, request: Request):
+    if request.headers.get("x-store-vision") != "1":
+        raise HTTPException(403)
+    with database() as conn:
+        conn.execute("INSERT INTO adjustments (timestamp, occupancy) VALUES (%s,%s)",
+                     (to_iso(datetime.now(timezone.utc)), body.value))
+    return {"ok": True}
+
+
+@app.get("/")
+def index():
+    return FileResponse(ROOT / "static" / "dashboard.html")
+
+
+@app.get("/static/chart.js")
+def chart():
+    return FileResponse(ROOT / "static" / "chart.umd.min.js", media_type="text/javascript")
+
+
+@app.get("/healthz")
+def healthz():
+    return JSONResponse({"ok": True})

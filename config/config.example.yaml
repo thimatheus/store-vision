@@ -1,0 +1,96 @@
+# store-vision - copie para config/config.yaml e edite.
+# Coordenadas são frações da imagem (0.0 a 1.0): continuam válidas se você
+# trocar entre stream extra e principal. Use tools/calibrate.py para preenchê-las.
+
+site:
+  store_id: "loja-01"
+  timezone: "America/Sao_Paulo"
+  daily_reset_time: "04:00"      # início do "dia" para totais e lotação
+
+storage:
+  database_path: "data/store.db"
+  retention_days: 90             # só apaga eventos já sincronizados
+
+model:
+  weights: "models/yolo11n.pt"   # baixado automaticamente na 1ª execução
+  backend: "auto"                # auto | openvino | pytorch
+  imgsz: 640
+  confidence: 0.15               # baixo de propósito: o ByteTrack filtra depois
+
+performance:
+  # Importante quando o PC também é o caixa:
+  max_cpu_cores: 0               # 0 = metade dos núcleos lógicos
+  low_priority: true             # o ERP/PDV tem preferência no processador
+  keep_awake: true               # impede o Windows de suspender
+
+counting:
+  dead_band: 0.02                # faixa morta em volta da linha (fração da altura)
+  min_frames: 2                  # frames seguidos do outro lado para contar
+  cooldown_s: 0                  # deixe 0: acima disso perde quem sai e volta logo
+
+staff:                           # funcionários não entram na contagem
+  enabled: true
+  hue_min: 122                   # roxo / lilás (matiz do OpenCV, 0-179)
+  hue_max: 160
+  sat_min: 40
+  val_min: 50
+  min_fraction: 0.25             # fração do tronco nessa cor; ajuste com testar_uniforme.py
+
+sync:
+  enabled: false                 # mude para true quando o webhook existir
+  format: "totals"               # totals = clientes por hora | events = eventos brutos
+  heartbeat_s: 900               # sinal de vida quando não há movimento
+  url: "https://seu-sistema.exemplo.com/webhooks/entrantes"
+  token: "${STORE_VISION_API_TOKEN}"   # variável de ambiente; "" = sem token
+  batch_size: 100
+  interval_s: 15
+  timeout_s: 10
+
+cloud:                           # painel hospedado (pasta cloud/); veja o README
+  enabled: false
+  url: "https://SEU-PROJETO.vercel.app"
+  token: ""                      # o mesmo INGEST_TOKEN da hospedagem
+  interval_s: 15                 # envia quando algo muda
+  heartbeat_s: 600               # sinal de vida sem movimento
+
+dashboard:
+  enabled: true                  # false = a máquina só coleta
+  # Sem senha, o painel só abre no próprio computador (127.0.0.1).
+  host: "0.0.0.0"
+  port: 8080
+  username: "admin"
+  password: ""                   # defina para acessar de outros aparelhos
+  debug_stream: false            # vídeo com caixas; gasta CPU enquanto aberto
+
+cameras:
+  - id: "porta"
+    name: "Entrada principal"
+    enabled: true
+    ip: "192.168.1.101"          # reserve este IP no roteador
+    username: "admin"
+    password: "SENHA_DA_CAMERA"  # caracteres especiais são tratados sozinhos
+    subtype: 1                   # 1 = stream extra (recomendado) | 0 = principal
+    # RTSP montado: rtsp://admin:SENHA@IP:554/cam/realmonitor?channel=1&subtype=1
+    target_fps: 5
+    priority: 3                  # maior = perde menos FPS se o PC apertar
+    anchor: "bottom_center"      # bottom_center (câmera inclinada) | center (de cima)
+    # line:                      # preenchido por: python tools/calibrate.py --camera porta
+    #   start: [0.10, 0.60]
+    #   end: [0.90, 0.60]
+    #   inside_point: [0.50, 0.85]   # um ponto do lado de DENTRO da loja
+    zones: []
+
+  - id: "caixa"
+    name: "Fila do caixa"
+    enabled: false
+    ip: "192.168.1.102"
+    password: "SENHA_DA_CAMERA"
+    target_fps: 4
+    priority: 1
+    zones: []
+    # zones:
+    #   - id: "fila"
+    #     name: "Fila"
+    #     points: [[0.2, 0.4], [0.8, 0.4], [0.8, 0.95], [0.2, 0.95]]
+    #     min_dwell_s: 3         # ignora quem só passou
+    #     exit_grace_s: 2        # tolera perdas curtas de detecção
