@@ -149,8 +149,11 @@ async function refresh() {
     $('passrate').textContent = hours > 0
       ? `${byHour[d.summary.hour_index]} nesta hora · média de ${Math.round(passers / hours)} por hora` : '';
     // Quem passa longe da zona e entra pode levar a mais de 100%: é uma estimativa.
-    $('attract').textContent = passers ? Math.min(100, Math.round(100 * d.summary.entries / passers)) + '%' : '–';
-    $('passers').textContent = `${d.summary.entries} entradas para ${passers} que passaram na frente`;
+    // Abaixo de 10%, uma casa decimal: 1 em 172 é 0,6%, não 1%.
+    const share = passers ? Math.min(100, 100 * d.summary.entries / passers) : null;
+    $('attract').textContent = share == null ? '–'
+      : share.toLocaleString('pt-BR', { maximumFractionDigits: share < 10 ? 1 : 0 }) + '%';
+    $('passers').textContent = `${d.summary.entries} ${d.summary.entries === 1 ? 'entrada' : 'entradas'} para ${passers} que passaram na frente`;
     draw(d.summary.hourly);
     if (hasStreet) drawPassers(d.summary.hourly.map(h => String(h.hour).padStart(2, '0') + 'h'), byHour);
     $('cams').replaceChildren(); $('zones').replaceChildren(); $('staffzones').replaceChildren();
