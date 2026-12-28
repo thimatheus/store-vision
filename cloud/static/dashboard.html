@@ -41,7 +41,7 @@
   <tbody id="zones"></tbody></table>
 </div>
 <div class="card scroll" id="staffcard" hidden><h2>Equipe (atrás do caixa)</h2>
-  <table><thead><tr><th>Câmera / zona</th><th>Agora</th><th>Tempo ocupado hoje</th><th>Períodos</th><th>Maior período</th></tr></thead>
+  <table><thead><tr><th>Câmera / zona</th><th>Agora</th><th>Tempo no caixa hoje</th><th>Períodos</th><th>Maior período</th></tr></thead>
   <tbody id="staffzones"></tbody></table>
 </div>
 <div class="card" id="streamcard" hidden><h2>Vídeo de diagnóstico <span class="muted">(gasta processador enquanto aberto)</span></h2>
@@ -118,7 +118,7 @@ async function refresh() {
             || { total_s: 0, periods: 0, max_s: 0 };
           const line = $('staffzones').insertRow();
           cell(line, `${c.name} / ${z.name}`);
-          cell(line, z.count ? 'ocupado há ' + duration(z.current_s) : 'vazio');
+          cell(line, z.count ? 'no caixa há ' + duration(z.current_s) : 'ninguém no caixa');
           cell(line, duration(t.total_s + z.current_s));
           cell(line, t.periods + (z.current_s ? 1 : 0));
           cell(line, duration(Math.max(t.max_s, z.current_s)));
