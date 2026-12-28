@@ -13,6 +13,7 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
+from urllib.parse import parse_qsl, urlencode
 
 import psycopg
 from fastapi import FastAPI, HTTPException, Request
@@ -88,6 +89,35 @@ async def auth(request: Request, call_next):
             return Response(status_code=401,
                             headers={"WWW-Authenticate": 'Basic realm="store-vision"'})
     return await call_next(request)
+
+
+class RestorePath:
+    """A regra do vercel.json pode entregar o destino (/api/index) em vez do endereço
+    pedido; o original vem no parâmetro vpath e é recolocado aqui, antes da autenticação."""
+
+    def __init__(self, inner):
+        self.inner = inner
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http":
+            query = parse_qsl(scope.get("query_string", b"").decode(), keep_blank_values=True)
+            original = next((v for k, v in query if k == "vpath"), None)
+            if original is not None:
+                scope = dict(scope)
+                if scope["path"].rstrip("/") in ("/api/index", "/api/index.py"):
+                    scope["path"] = "/" + original.lstrip("/")
+                    scope["raw_path"] = scope["path"].encode()
+                scope["query_string"] = urlencode([p for p in query if p[0] != "vpath"]).encode()
+        await self.inner(scope, receive, send)
+
+
+app.add_middleware(RestorePath)
+
+
+@app.exception_handler(404)
+async def not_found(request: Request, exc):
+    # Mostrar o caminho recebido facilita diagnosticar o roteamento da hospedagem.
+    return JSONResponse({"detail": "Not Found", "path": request.url.path}, status_code=404)
 
 
 class Event(BaseModel):
