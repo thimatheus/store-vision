@@ -23,6 +23,12 @@ performance:
   low_priority: true             # o ERP/PDV tem preferência no processador
   keep_awake: true               # impede o Windows de suspender
 
+motion:                          # economiza processador com a imagem parada
+  enabled: true
+  idle_fps: 1                    # análises por segundo sem movimento
+  min_area: 0.004                # fração da imagem que precisa mudar (menor = mais sensível)
+  hold_s: 3                      # continua no ritmo normal depois do movimento
+
 counting:
   dead_band: 0.02                # faixa morta em volta da linha (fração da altura)
   min_frames: 2                  # frames seguidos do outro lado para contar

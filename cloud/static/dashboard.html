@@ -107,7 +107,7 @@ async function refresh() {
       const row = $('cams').insertRow();
       cell(row, c.name + (c.calibrated ? '' : ' (sem calibração)'));
       cell(row, c.online ? '● Online' : '● Offline', c.online ? 'on' : 'off');
-      cell(row, `${c.fps} (${c.target_fps})`);
+      cell(row, c.idle ? `${c.fps} (sem movimento)` : `${c.fps} (${c.target_fps})`);
       cell(row, c.inference_ms == null ? '–' : c.inference_ms + ' ms');
       cell(row, c.last_frame_age_s == null ? '–' : `há ${c.last_frame_age_s} s`);
       cell(row, c.reconnects); cell(row, c.people);

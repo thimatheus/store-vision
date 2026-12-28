@@ -219,6 +219,12 @@ O histórico já gravado sobe sozinho. O webhook do sistema de gestão (`sync`) 
 saindo da loja. O vídeo de diagnóstico só existe no painel local: para usá-lo, ligue
 `dashboard.enabled` temporariamente.
 
+## Consumo de processador
+
+Com `motion.enabled: true` (padrão), a análise roda em `target_fps` enquanto a imagem muda e
+cai para `idle_fps` quando está parada. Se pessoas em movimento demorarem a ser percebidas,
+reduza `min_area`; se nunca ficar parado (porta com rua ao fundo, reflexos, TV), aumente.
+
 ## Zona de equipe (atrás do caixa)
 
 ```powershell

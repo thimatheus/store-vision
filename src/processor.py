@@ -13,7 +13,8 @@ import cv2
 import numpy as np
 import supervision as sv
 
-from .config import CameraConfig, CountingConfig, LineConfig, StaffConfig, ZoneConfig
+from .config import (CameraConfig, CountingConfig, LineConfig, MotionConfig, StaffConfig,
+                     ZoneConfig)
 
 log = logging.getLogger(__name__)
 
@@ -356,13 +357,34 @@ class CameraPipeline:
         return frame
 
 
+class MotionGate:
+    """Compara uma miniatura em cinza com um fundo que se atualiza aos poucos."""
+
+    def __init__(self, min_area: float):
+        self.min_area = min_area
+        self._background = None
+
+    def moving(self, image) -> bool:
+        small = cv2.resize(image, (160, 90), interpolation=cv2.INTER_AREA)
+        gray = cv2.GaussianBlur(cv2.cvtColor(small, cv2.COLOR_BGR2GRAY), (5, 5), 0)
+        if self._background is None:
+            self._background = gray.astype(np.float32)
+            return True
+        changed = cv2.absdiff(gray, cv2.convertScaleAbs(self._background)) > 18
+        cv2.accumulateWeighted(gray, self._background, 0.2)
+        return float(np.count_nonzero(changed)) / changed.size >= self.min_area
+
+
 class _CameraState:
     def __init__(self, reader, pipeline: CameraPipeline):
         self.reader = reader
         self.pipeline = pipeline
-        self.last_run = 0.0
+        self.last_run = 0.0    # última análise pelo modelo
+        self.last_check = 0.0  # último frame examinado
+        self.gate: MotionGate | None = None
+        self.active_until = 0.0
         self.last_seq = 0
-        self.runs: deque[float] = deque(maxlen=30)
+        self.runs: deque[float] = deque(maxlen=200)
         self.inference_ms: float | None = None
         self.people = 0
         self.jpeg: bytes | None = None
@@ -372,11 +394,16 @@ class _CameraState:
 class Processor(threading.Thread):
     """Divide um único modelo entre as câmeras, respeitando target_fps e prioridade."""
 
-    def __init__(self, detector, pipelines, readers, debug_stream: bool = False):
+    def __init__(self, detector, pipelines, readers, debug_stream: bool = False,
+                 motion: MotionConfig | None = None):
         super().__init__(name="processor", daemon=True)
         self.detector = detector
         self.debug_stream = debug_stream
         self.cameras = {p.cam.id: _CameraState(readers[p.cam.id], p) for p in pipelines}
+        self.motion = motion if motion and motion.enabled else None
+        if self.motion:
+            for state in self.cameras.values():
+                state.gate = MotionGate(self.motion.min_area)
         self.stop_event = threading.Event()
         self.heartbeat = time.monotonic()
 
@@ -396,7 +423,7 @@ class Processor(threading.Thread):
         best, best_score, best_frame = None, 0.0, None
         for state in self.cameras.values():
             cam = state.pipeline.cam
-            lateness = (now - state.last_run) * cam.target_fps
+            lateness = (now - state.last_check) * cam.target_fps
             if lateness < 0.97:
                 continue
             frame = state.reader.latest()
@@ -413,7 +440,14 @@ class Processor(threading.Thread):
         state, frame = self._next_camera(now)
         if state is None:
             return False
-        state.last_run, state.last_seq = now, frame.seq
+        state.last_check, state.last_seq = now, frame.seq
+        if self.motion:
+            # O teste de movimento é barato e roda no ritmo cheio: quem chega é visto já.
+            if state.gate.moving(frame.image):
+                state.active_until = now + self.motion.hold_s
+            if now >= state.active_until and now - state.last_run < 1 / self.motion.idle_fps:
+                return True
+        state.last_run = now
         detections = self.detector.detect(frame.image)
         elapsed = (time.monotonic() - now) * 1000
         state.inference_ms = elapsed if state.inference_ms is None \
@@ -439,9 +473,10 @@ class Processor(threading.Thread):
     def status(self) -> list[dict]:
         result = []
         for cam_id, state in self.cameras.items():
-            runs = list(state.runs)
+            now = time.monotonic()
+            runs = [r for r in list(state.runs) if now - r < 5]
             fps = 0.0
-            if len(runs) > 1 and time.monotonic() - runs[-1] < 5:
+            if len(runs) > 1:
                 fps = (len(runs) - 1) / (runs[-1] - runs[0])
             cam = state.pipeline.cam
             online = state.reader.status()["online"]
@@ -450,6 +485,7 @@ class Processor(threading.Thread):
                 "fps": round(fps, 1), "target_fps": cam.target_fps,
                 "inference_ms": None if state.inference_ms is None else round(state.inference_ms),
                 "people": state.people if online else 0,
+                "idle": bool(self.motion) and online and now >= state.active_until,
                 "calibrated": bool(cam.line or cam.zones),
                 "zones": [{"id": z.cfg.id, "name": z.cfg.name or z.cfg.id,
                            "staff": z.cfg.staff, "current_s": round(z.current_s) if online else 0,

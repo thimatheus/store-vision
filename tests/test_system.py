@@ -372,3 +372,48 @@ def test_cloud_push_sends_changes_and_resends_reclassified(tmp_path):
         worker.push(client)
         assert bodies[-1]["cameras"][0]["online"] is False and len(bodies) == 4
     assert db.pending_count() == 1                                 # webhook é independente
+
+
+def test_motion_gate_saves_inference_only_while_still(tmp_path):
+    from src.config import MotionConfig
+    from src.camera_stream import Frame
+    from src.processor import Processor
+
+    class Reader:
+        def __init__(self):
+            self.seq, self.moving = 0, False
+
+        def latest(self):
+            self.seq += 1
+            image = np.full((360, 640, 3), 120, np.uint8)
+            if self.moving:
+                x = (self.seq * 40) % 560
+                image[100:300, x:x + 80] = 250
+            return Frame(image, self.seq, time.monotonic())
+
+        def status(self):
+            return {"online": True, "last_frame_age_s": 0.0, "reconnects": 0}
+
+    class Detector:
+        calls = 0
+
+        def detect(self, image):
+            Detector.calls += 1
+            return sv.Detections.empty()
+
+    reader = Reader()
+    cam = CameraConfig(id="porta", url="x://y", target_fps=20)
+    processor = Processor(Detector(), [CameraPipeline(cam, CountingConfig(), Database(tmp_path / "s.db"))],
+                          {"porta": reader}, motion=MotionConfig(idle_fps=2, hold_s=0.5))
+
+    def run(seconds):
+        before, end = Detector.calls, time.monotonic() + seconds
+        while time.monotonic() < end:
+            if not processor.step():
+                time.sleep(0.002)
+        return Detector.calls - before
+
+    run(1.0)                                    # assenta o fundo
+    assert run(2.0) <= 6 and processor.status()[0]["idle"]
+    reader.moving = True
+    assert run(1.0) >= 14 and not processor.status()[0]["idle"]

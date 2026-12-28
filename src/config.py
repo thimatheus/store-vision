@@ -60,6 +60,14 @@ class PerformanceConfig(Strict):
     keep_awake: bool = True
 
 
+class MotionConfig(Strict):
+    """Economia de processador: sem movimento na imagem, analisa bem menos."""
+    enabled: bool = True
+    idle_fps: float = Field(1.0, ge=0.5, le=5)     # ritmo com a imagem parada
+    min_area: float = Field(0.004, gt=0, le=0.5)   # fração da imagem que precisa mudar
+    hold_s: float = Field(3.0, ge=0.5)             # segue no ritmo normal após o movimento
+
+
 class CountingConfig(Strict):
     dead_band: float = Field(0.02, ge=0, le=0.3)
     min_frames: int = Field(2, ge=1, le=10)
@@ -187,6 +195,7 @@ class AppConfig(Strict):
     model: ModelConfig = ModelConfig()
     performance: PerformanceConfig = PerformanceConfig()
     counting: CountingConfig = CountingConfig()
+    motion: MotionConfig = MotionConfig()
     staff: StaffConfig = StaffConfig()
     sync: SyncConfig = SyncConfig()
     cloud: CloudConfig = CloudConfig()

@@ -160,6 +160,7 @@ class CloudWorker(threading.Thread):
         cameras = self.camera_status()
         # O que muda o que se vê no painel: câmera caiu/voltou, caixa ocupado/vazio.
         shape = [(c["id"], c["online"], [bool(z["count"]) for z in c["zones"]]) for c in cameras]
+        # "idle" fica de fora de propósito: alternar ritmo não justifica um envio.
         if (not events and shape == self._last_shape
                 and time.monotonic() - self._last_post < self.cfg.heartbeat_s):
             return 0

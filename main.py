@@ -82,7 +82,7 @@ def run(config_path: Path) -> int:
     readers = {c.id: RTSPStreamReader(c.id, c.source).start() for c in cameras}
     processor = Processor(detector,
                           [CameraPipeline(c, cfg.counting, database, cfg.staff) for c in cameras],
-                          readers, cfg.dashboard.debug_stream)
+                          readers, cfg.dashboard.debug_stream, cfg.motion)
     doors = {c.id for c in cameras if c.line}
     sync = SyncWorker(
         cfg.sync, cfg.site.store_id, database, cfg.storage.retention_days,
