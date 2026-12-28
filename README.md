@@ -219,6 +219,12 @@ O histórico já gravado sobe sozinho. O webhook do sistema de gestão (`sync`) 
 saindo da loja. O vídeo de diagnóstico só existe no painel local: para usá-lo, ligue
 `dashboard.enabled` temporariamente.
 
+## Ícone na bandeja (Windows)
+
+Com o início automático, um ícone ao lado do relógio mostra o estado (verde: rodando; cinza:
+pausado; laranja: reiniciando) e permite abrir o painel, ver o registro, pausar, reiniciar ou
+encerrar. Para voltar depois de encerrar: `scripts\iniciar.ps1`.
+
 ## Consumo de processador
 
 Com `motion.enabled: true` (padrão), a análise roda em `target_fps` enquanto a imagem muda e
