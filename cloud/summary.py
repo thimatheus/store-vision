@@ -22,13 +22,42 @@ def business_day_start(now: datetime, tz: str, reset_hhmm: str) -> datetime:
     return start
 
 
-def summarize(events, adjustments, tz: str, start: datetime) -> dict:
+def rhythm(entry_times: list[datetime], hourly: list, start: datetime, now: datetime) -> dict:
+    """Tempo sem cliente e horas de maior e menor movimento (só entradas de clientes)."""
+    result = {"since_last_entry_s": None, "longest_gap": None, "busiest": None, "quietest": None}
+    if not entry_times:
+        return result
+    result["since_last_entry_s"] = max(0, round((now - entry_times[-1]).total_seconds()))
+    gaps = [((b - a).total_seconds(), a, b) for a, b in zip(entry_times, entry_times[1:])]
+    if gaps:
+        seconds, a, b = max(gaps)
+        local = lambda t: t.astimezone(start.tzinfo).strftime("%H:%M")
+        result["longest_gap"] = {"seconds": round(seconds), "from": local(a), "to": local(b)}
+
+    index = lambda t: int((t - start).total_seconds() // 3600) % 24
+    first, last, current = index(entry_times[0]), index(entry_times[-1]), index(now)
+    result["busiest"] = _hours(hourly, range(first, last + 1), max)
+    # O horário da loja não é conhecido: compara só as horas completas entre a primeira e a
+    # última entrada, para a madrugada e a hora em andamento não virarem "a mais fraca".
+    complete = [i for i in range(first, last + 1) if i != current]
+    if len(complete) > 1:
+        result["quietest"] = _hours(hourly, complete, min)
+    return result
+
+
+def _hours(hourly: list, indexes, pick) -> dict:
+    count = pick(hourly[i]["in"] for i in indexes)
+    return {"count": count, "hours": [hourly[i]["hour"] for i in indexes if hourly[i]["in"] == count]}
+
+
+def summarize(events, adjustments, tz: str, start: datetime, now: datetime | None = None) -> dict:
     """events/adjustments: linhas do banco (acesso por chave) desde `start`."""
     zone_tz = ZoneInfo(tz)
     hourly = [{"hour": (start.hour + i) % 24, "in": 0, "out": 0} for i in range(24)]
     entries = exits = occupancy = staff_entries = 0
     dwell: dict[tuple[str, str], list[float]] = {}
     staff_dwell: dict[tuple[str, str], list[float]] = {}
+    entry_times: list[datetime] = []
     # Ordem cronológica com piso em zero a cada passo: uma saída a mais
     # não deixa a lotação "devendo" para as próximas entradas.
     timeline = sorted([(r["timestamp"], 0, r) for r in events] +
@@ -50,10 +79,12 @@ def summarize(events, adjustments, tz: str, start: datetime) -> dict:
         if row["evento"] == "in":
             entries += 1
             occupancy += 1
+            entry_times.append(from_iso(stamp))
         else:
             exits += 1
             occupancy = max(0, occupancy - 1)
     return {
+        **rhythm(entry_times, hourly, start, now or datetime.now(timezone.utc)),
         "since": start.isoformat(), "entries": entries, "exits": exits,
         "occupancy": occupancy, "hourly": hourly, "staff_entries": staff_entries,
         "dwell": [{"camera_id": c, "zone_id": z, "visits": len(v),

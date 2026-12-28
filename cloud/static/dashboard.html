@@ -31,6 +31,11 @@
   <div class="card kpi">Saídas de clientes<b id="out">–</b></div>
   <div class="card kpi">Lotação estimada<b id="occ">–</b><button id="adjust">Corrigir</button></div>
 </div>
+<div class="kpis">
+  <div class="card kpi">Sem entrar cliente há<b id="gap">–</b><span class="muted" id="longest"></span></div>
+  <div class="card kpi">Hora de mais clientes<b id="busiest">–</b><span class="muted" id="busiestn"></span></div>
+  <div class="card kpi">Hora de menos clientes<b id="quietest">–</b><span class="muted" id="quietestn"></span></div>
+</div>
 <div class="card"><h2>Movimento por hora</h2><div style="height:260px"><canvas id="chart"></canvas></div></div>
 <div class="card scroll"><h2>Câmeras</h2>
   <table><thead><tr><th>Câmera</th><th>Status</th><th>FPS (meta)</th><th>Inferência</th><th>Último frame</th><th>Reconexões</th><th>Pessoas</th></tr></thead>
@@ -60,6 +65,13 @@ function duration(s) {
   if (s < 60) return s + ' s';
   const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60);
   return h ? `${h} h ${m} min` : `${m} min ${s % 60} s`;
+}
+function showHour(id, info) {
+  const two = n => String(n).padStart(2, '0') + 'h';
+  $(id).textContent = info ? `${two(info.hours[0])}–${two((info.hours[0] + 1) % 24)}` : '–';
+  const others = info ? info.hours.slice(1).map(two).join(', ') : '';
+  $(id + 'n').textContent = info ? `${info.count} ${info.count === 1 ? 'cliente' : 'clientes'}`
+    + (others ? ` · empate com ${others}` : '') : 'ainda sem dados suficientes';
 }
 function draw(hourly) {
   const color = getComputedStyle(document.body).color;
@@ -100,6 +112,12 @@ async function refresh() {
     $('out').textContent = d.summary.exits;
     $('occ').textContent = occupancy = d.summary.occupancy;
     $('staff').textContent = d.summary.staff_entries ? `+ ${d.summary.staff_entries} de funcionários (não contadas)` : '';
+    const gap = d.summary.since_last_entry_s, longest = d.summary.longest_gap;
+    $('gap').textContent = gap == null ? '–' : duration(gap);
+    $('longest').textContent = longest
+      ? `maior intervalo hoje: ${duration(longest.seconds)} (${longest.from} às ${longest.to})` : '';
+    showHour('busiest', d.summary.busiest);
+    showHour('quietest', d.summary.quietest);
     draw(d.summary.hourly);
     $('cams').replaceChildren(); $('zones').replaceChildren(); $('staffzones').replaceChildren();
     let zones = 0, staffZones = 0;

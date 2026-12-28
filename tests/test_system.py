@@ -2,6 +2,8 @@ import asyncio
 import json
 import shutil
 import time
+from cloud.summary import to_iso
+from zoneinfo import ZoneInfo
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -432,3 +434,20 @@ def test_motion_outside_line_and_zones_is_ignored():
     door[120:220, 220:300] = 250        # em cima dela
     assert not gate.moving(corridor)
     assert gate.moving(door)
+
+
+def test_summary_reports_gaps_and_best_and_worst_hours():
+    from cloud.summary import summarize
+
+    start = datetime(2026, 1, 5, 4, 0, tzinfo=ZoneInfo("America/Sao_Paulo"))
+    at = lambda h, m: start.replace(hour=h, minute=m)
+    event = lambda t, staff=0: {"timestamp": to_iso(t), "evento": "in", "is_staff": staff,
+                                "camera_id": "c", "zone_id": None, "duration_s": None}
+    times = [at(9, 0), at(9, 10), at(9, 20), at(10, 30), at(11, 5), at(11, 50)]
+    data = summarize([event(t) for t in times] + [event(at(12, 0), staff=1)], [],
+                     "America/Sao_Paulo", start, now=at(12, 20))
+    assert data["since_last_entry_s"] == 30 * 60  # funcionário não zera o contador
+    assert data["longest_gap"] == {"seconds": 70 * 60, "from": "09:20", "to": "10:30"}
+    assert data["busiest"] == {"count": 3, "hours": [9]}
+    assert data["quietest"] == {"count": 1, "hours": [10]}
+    assert summarize([], [], "America/Sao_Paulo", start, now=at(12, 0))["busiest"] is None
