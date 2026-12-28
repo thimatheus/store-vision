@@ -94,7 +94,10 @@ class StaffConfig(Strict):
 
 class SyncConfig(Strict):
     enabled: bool = False
-    format: Literal["totals", "events"] = "totals"
+    format: Literal["totals", "events", "report"] = "totals"
+    # format=report: horários (locais) em que o relatório do dia é enviado. O último é o
+    # fechamento; se o computador estiver desligado, sai quando ele ligar.
+    send_times: list[str] = Field(["15:00", "22:15"], min_length=1, max_length=24)
     heartbeat_s: float = Field(900, ge=30)
     url: str = ""
     token: str = ""
@@ -104,6 +107,9 @@ class SyncConfig(Strict):
 
     @model_validator(mode="after")
     def _url(self):
+        for text in self.send_times:
+            if not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", text):
+                raise ValueError(f"sync.send_times: '{text}' não é um horário HH:MM")
         if self.enabled and not self.url.startswith(("http://", "https://")):
             raise ValueError("sync.enabled=true exige sync.url http(s)")
         return self

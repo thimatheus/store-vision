@@ -578,3 +578,39 @@ def test_history_shows_time_without_collection():
     assert first["collected"]["missing_s"] == 2 * 3600      # 12-13h e 21-22h
     assert idle["collected"]["missing_s"] == 12 * 3600      # dia inteiro desligado
     assert today["collected"]["missing_s"] == 3600          # abriu 10h, ligou 11h
+
+
+def test_daily_report_is_sent_at_the_chosen_times(tmp_path):
+    tz = ZoneInfo("America/Sao_Paulo")
+    at = lambda day, hour, minute=0: datetime(2026, 1, day, hour, minute, tzinfo=tz)
+    db = Database(tmp_path / "r.db")
+    for hour, kind in ((10, "in"), (11, "out"), (16, "in")):
+        db.insert_event("entrada", kind, 1, 0.9, when=at(5, hour))
+    db.insert_event("entrada", "zone_dwell", 2, 0.9, zone_id="corredor", duration_s=2,
+                    when=at(5, 10))
+    bodies, status = [], [500]
+
+    def handler(request):
+        bodies.append(json.loads(request.content))
+        return httpx.Response(status[0])
+
+    worker = SyncWorker(SyncConfig(enabled=True, url="http://x/w", format="report"), "loja", db,
+                        90, street_zones={("entrada", "corredor")})
+
+    async def send(now):
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            return await worker.send_report(client, now)
+
+    with pytest.raises(RuntimeError):
+        asyncio.run(send(at(5, 15, 1)))
+    status[0] = 200
+    assert asyncio.run(send(at(5, 15, 2))) == 1
+    assert asyncio.run(send(at(5, 18))) == 0
+    partial = bodies[-1]
+    assert (partial["data"], partial["fechamento"], partial["entrantes"]) == ("2026-01-05", False, 1)
+    assert partial["passantes"] == 1 and partial["atracao_percentual"] == 100.0
+    # Desligado às 22:15: o fechamento do dia 5 sai na manhã seguinte.
+    assert asyncio.run(send(at(6, 9))) == 1
+    final = bodies[-1]
+    assert (final["data"], final["fechamento"], final["entrantes"]) == ("2026-01-05", True, 2)
+    assert db.fetch_unsynced(10) == []

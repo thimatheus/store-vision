@@ -31,6 +31,7 @@ CREATE TABLE IF NOT EXISTS adjustments (
     timestamp TEXT NOT NULL,
     occupancy INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 -- Períodos em que o sistema esteve coletando (para mostrar as falhas no histórico).
 CREATE TABLE IF NOT EXISTS coverage (
     start     TEXT PRIMARY KEY,
@@ -161,6 +162,33 @@ class Database:
             self._conn.execute('DELETE FROM coverage WHERE "end" < ?', (cutoff,))
             return self._conn.execute(
                 "DELETE FROM events WHERE synced=1 AND timestamp < ?", (cutoff,)).rowcount
+
+    def get_meta(self, key: str) -> str | None:
+        with self._lock:
+            row = self._conn.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+        return row["value"] if row else None
+
+    def set_meta(self, key: str, value: str) -> None:
+        with self._lock, self._conn:
+            self._conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?,?)",
+                               (key, value))
+
+    def rows_between(self, start: datetime, end: datetime) -> tuple[list, list]:
+        """(eventos, ajustes de lotação) do período."""
+        span = (to_iso(start), to_iso(end))
+        with self._lock:
+            events = self._conn.execute(
+                "SELECT timestamp, evento, camera_id, zone_id, duration_s, is_staff FROM events "
+                "WHERE timestamp >= ? AND timestamp < ?", span).fetchall()
+            adjustments = self._conn.execute(
+                "SELECT timestamp, occupancy FROM adjustments "
+                "WHERE timestamp >= ? AND timestamp < ?", span).fetchall()
+        return events, adjustments
+
+    def mark_synced_before(self, moment: datetime) -> None:
+        with self._lock, self._conn:
+            self._conn.execute("UPDATE events SET synced=1 WHERE synced=0 AND timestamp < ?",
+                               (to_iso(moment),))
 
     def day_summary(self, tz: str, reset_hhmm: str, now: datetime | None = None) -> dict:
         now = now or datetime.now(timezone.utc)

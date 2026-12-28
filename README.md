@@ -225,6 +225,26 @@ O computador da loja registra quando esteve coletando (todas as câmeras de cont
 histórico mostra quanto faltou em cada dia. Falta de internet não conta: os dados sobem depois.
 Defina `STORE_HOURS` na Vercel (ex.: `10:00-22:00`) para contar da abertura ao fechamento.
 
+## Relatório diário pelo webhook (`sync.format: report`)
+
+O computador da loja faz um `POST` nos horários de `sync.send_times` (padrão 15:00 e 22:15), com
+`Authorization: Bearer <token>`. Responda **HTTP 200**; qualquer outra resposta gera nova tentativa.
+Grave por **`store_id` + `data`**, sobrescrevendo: o envio da tarde é parcial e o de fechamento
+(`"fechamento": true`) traz o dia completo. Desligado na hora, envia quando ligar (até 7 dias).
+
+```json
+{"tipo": "relatorio_diario", "store_id": "loja-01", "data": "2026-12-28",
+ "gerado_em": "2026-12-28T22:15:02-03:00", "fechamento": true,
+ "entrantes": 84, "saidas": 83, "passantes": 1520, "atracao_percentual": 5.5,
+ "tempo_medio_visita_s": 410,
+ "hora_mais_clientes": {"horas": [18], "clientes": 14},
+ "hora_menos_clientes": {"horas": [10], "clientes": 2},
+ "maior_intervalo_sem_cliente": {"segundos": 2100, "de": "10:12", "ate": "10:47"},
+ "sem_entrar_cliente_s": 960, "caixa_atendido_s": 36000,
+ "por_hora": [{"hora": 9, "entrantes": 3, "saidas": 2, "passantes": 60}],
+ "cameras_offline": []}
+```
+
 ## Ícone na bandeja (Windows)
 
 Com o início automático, um ícone ao lado do relógio mostra o estado (verde: rodando; cinza:

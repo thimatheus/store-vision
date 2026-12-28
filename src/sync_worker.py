@@ -17,7 +17,8 @@ from zoneinfo import ZoneInfo
 import httpx
 
 from .config import CloudConfig, SyncConfig
-from .database import from_iso
+from .database import from_iso, to_iso
+from .report import build_report, pending_slots
 
 log = logging.getLogger(__name__)
 
@@ -26,7 +27,8 @@ class SyncWorker(threading.Thread):
     def __init__(self, cfg: SyncConfig, store_id: str, database, retention_days: int,
                  transport: httpx.AsyncBaseTransport | None = None,
                  tz: str = "America/Sao_Paulo",
-                 offline_cameras: Callable[[], list[str]] = lambda: []):
+                 offline_cameras: Callable[[], list[str]] = lambda: [],
+                 reset_time: str = "04:00", street_zones: set | None = None):
         super().__init__(name="sync", daemon=True)
         self.cfg = cfg
         self.store_id = store_id
@@ -38,6 +40,8 @@ class SyncWorker(threading.Thread):
         self.last_error: str | None = None
         self.tz = ZoneInfo(tz)
         self.offline_cameras = offline_cameras
+        self.reset_time = reset_time
+        self.street_zones = street_zones or set()
         self._last_post = float("-inf")
         self._last_offline: list[str] = []
 
@@ -86,6 +90,23 @@ class SyncWorker(threading.Thread):
         self.db.mark_synced(events)
         return len(events)
 
+    async def send_report(self, client: httpx.AsyncClient,
+                          now: datetime | None = None) -> int:
+        """Envia os relatórios cujo horário chegou. Devolve quantos foram aceitos."""
+        now = now or datetime.now(timezone.utc)
+        saved = self.db.get_meta("report_sent")
+        last = from_iso(saved).astimezone(self.tz) if saved else None
+        sent = 0
+        for start, slot, final in pending_slots(self.cfg.send_times, self.tz.key,
+                                                self.reset_time, last, now):
+            await self._post(client, build_report(
+                self.db, self.store_id, self.tz.key, start, final, self.street_zones,
+                sorted(self.offline_cameras()), now))
+            self.db.set_meta("report_sent", to_iso(slot))
+            self.db.mark_synced_before(slot)  # libera a limpeza por retention_days
+            sent += 1
+        return sent
+
     async def send_batch(self, client: httpx.AsyncClient) -> int:
         """Envia um lote; devolve quantos foram confirmados. Lança exceção se falhar."""
         events = self.db.fetch_unsynced(self.cfg.batch_size)
@@ -113,10 +134,11 @@ class SyncWorker(threading.Thread):
                         next_purge = time.monotonic() + 3600
                         self.db.purge(self.retention_days)
                     if self.cfg.enabled:
-                        send = self.send_totals if self.cfg.format == "totals" else self.send_batch
+                        send = {"totals": self.send_totals, "events": self.send_batch,
+                                "report": self.send_report}[self.cfg.format]
                         sent = await send(client)
                         failures = 0
-                        if sent == self.cfg.batch_size:
+                        if self.cfg.format != "report" and sent == self.cfg.batch_size:
                             wait = 0.05  # há fila acumulada: esvaziar
                 except Exception as exc:
                     failures += 1

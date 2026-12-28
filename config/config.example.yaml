@@ -47,7 +47,8 @@ staff:                           # funcionários não entram na contagem
 
 sync:
   enabled: false                 # mude para true quando o webhook existir
-  format: "totals"               # totals = clientes por hora | events = eventos brutos
+  format: "report"               # report = resumo do dia nos horários abaixo | totals | events
+  send_times: ["15:00", "22:15"]  # o último é o fechamento
   heartbeat_s: 900               # sinal de vida quando não há movimento
   url: "https://seu-sistema.exemplo.com/webhooks/entrantes"
   token: "${STORE_VISION_API_TOKEN}"   # variável de ambiente; "" = sem token

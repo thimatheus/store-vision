@@ -87,7 +87,8 @@ def run(config_path: Path) -> int:
     doors = {c.id for c in cameras if c.line}
     sync = SyncWorker(
         cfg.sync, cfg.site.store_id, database, cfg.storage.retention_days,
-        tz=cfg.site.timezone,
+        tz=cfg.site.timezone, reset_time=cfg.site.daily_reset_time,
+        street_zones={(c.id, z.id) for c in cameras for z in c.zones if z.street},
         offline_cameras=lambda: [s["id"] for s in processor.status()
                                  if s["id"] in doors and not s["online"]])
     threads = [processor, sync]
