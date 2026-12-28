@@ -451,3 +451,24 @@ def test_summary_reports_gaps_and_best_and_worst_hours():
     assert data["busiest"] == {"count": 3, "hours": [9]}
     assert data["quietest"] == {"count": 1, "hours": [10]}
     assert summarize([], [], "America/Sao_Paulo", start, now=at(12, 0))["busiest"] is None
+
+
+def test_average_visit_pairs_entries_with_exits():
+    from cloud.summary import average_visit
+
+    at = lambda minute: datetime(2026, 1, 5, 9) + timedelta(minutes=minute)
+    crossings = [("out", at(0)), ("in", at(1)), ("in", at(3)), ("out", at(11)), ("out", at(19))]
+    assert average_visit(crossings) == {"avg_s": 13 * 60, "visits": 2}
+    assert average_visit([("in", at(0)), ("out", at(300))]) is None  # saída perdida
+    assert average_visit([]) is None
+
+
+def test_street_zone_is_saved_by_the_calibration(tmp_path):
+    from src.config import load_config, save_geometry
+
+    path = tmp_path / "c.yaml"
+    path.write_text('cameras:\n  - {id: entrada, url: "x://y"}\n', encoding="utf-8")
+    save_geometry(path, "entrada", zone={"id": "corredor", "street": True,
+                                         "points": [[0.1, 0.1], [0.5, 0.1], [0.5, 0.3]]})
+    zone = load_config(path).cameras[0].zones[0]
+    assert zone.street and not zone.staff and zone.min_dwell_s == 1

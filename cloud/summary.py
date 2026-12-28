@@ -50,6 +50,27 @@ def _hours(hourly: list, indexes, pick) -> dict:
     return {"count": count, "hours": [hourly[i]["hour"] for i in indexes if hourly[i]["in"] == count]}
 
 
+MAX_VISIT_S = 3 * 3600  # acima disso, o mais provável é uma saída não contada
+
+
+def average_visit(crossings: list[tuple[str, datetime]]) -> dict | None:
+    """Tempo médio na loja, estimado: a primeira entrada em aberto casa com a próxima saída.
+
+    Sem reconhecer ninguém, não se sabe quem saiu; a média, porém, quase não depende disso.
+    """
+    waiting: list[datetime] = []
+    stays = []
+    for direction, moment in crossings:
+        if direction == "in":
+            waiting.append(moment)
+            continue
+        while waiting and (moment - waiting[0]).total_seconds() > MAX_VISIT_S:
+            waiting.pop(0)
+        if waiting:
+            stays.append((moment - waiting.pop(0)).total_seconds())
+    return {"avg_s": round(sum(stays) / len(stays)), "visits": len(stays)} if stays else None
+
+
 def summarize(events, adjustments, tz: str, start: datetime, now: datetime | None = None) -> dict:
     """events/adjustments: linhas do banco (acesso por chave) desde `start`."""
     zone_tz = ZoneInfo(tz)
@@ -58,6 +79,7 @@ def summarize(events, adjustments, tz: str, start: datetime, now: datetime | Non
     dwell: dict[tuple[str, str], list[float]] = {}
     staff_dwell: dict[tuple[str, str], list[float]] = {}
     entry_times: list[datetime] = []
+    crossings: list[tuple[str, datetime]] = []
     # Ordem cronológica com piso em zero a cada passo: uma saída a mais
     # não deixa a lotação "devendo" para as próximas entradas.
     timeline = sorted([(r["timestamp"], 0, r) for r in events] +
@@ -76,6 +98,7 @@ def summarize(events, adjustments, tz: str, start: datetime, now: datetime | Non
             continue
         bucket = hourly[(from_iso(stamp).astimezone(zone_tz).hour - start.hour) % 24]
         bucket[row["evento"]] += 1
+        crossings.append((row["evento"], from_iso(stamp)))
         if row["evento"] == "in":
             entries += 1
             occupancy += 1
@@ -84,6 +107,7 @@ def summarize(events, adjustments, tz: str, start: datetime, now: datetime | Non
             exits += 1
             occupancy = max(0, occupancy - 1)
     return {
+        "visit": average_visit(crossings),
         **rhythm(entry_times, hourly, start, now or datetime.now(timezone.utc)),
         "since": start.isoformat(), "entries": entries, "exits": exits,
         "occupancy": occupancy, "hourly": hourly, "staff_entries": staff_entries,

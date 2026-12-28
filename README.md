@@ -227,6 +227,16 @@ Só conta o movimento perto da linha e das zonas desenhadas (`near_only`, `margi
 gente passando na rua ou no corredor não mantenha o consumo alto. Se pessoas em movimento demorarem a ser percebidas,
 reduza `min_area`; se nunca ficar parado (porta com rua ao fundo, reflexos, TV), aumente.
 
+## Atração da vitrine
+
+Desenhe uma zona no corredor ou calçada, fora do caminho de quem já está dentro:
+
+    python tools/calibrate.py --camera entrada --vitrine
+
+O painel passa a mostrar quantas pessoas passaram e a proporção que entrou. É uma estimativa:
+através de vidro há reflexos e pessoas não detectadas, então confira com uma contagem manual.
+Com essa zona a câmera fica analisando sempre que houver gente fora, e o consumo de processador sobe.
+
 ## Zona de equipe (atrás do caixa)
 
 ```powershell

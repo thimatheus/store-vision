@@ -42,7 +42,8 @@ def normalize(points, width, height):
             for x, y in points]
 
 
-def run_window(image, config_path: Path, camera_id: str, staff: bool = False) -> None:
+def run_window(image, config_path: Path, camera_id: str, staff: bool = False,
+               street: bool = False) -> None:
     height, width = image.shape[:2]
     # Ampliar o stream extra (pequeno) e nunca passar do tamanho da tela.
     scale = min(1280 / width, 720 / height)
@@ -111,7 +112,8 @@ def run_window(image, config_path: Path, camera_id: str, staff: bool = False) ->
                     zone_id = input("Nome curto da zona (ex.: fila, vitrine): ").strip()
                     zone_id = re.sub(r"[^A-Za-z0-9_-]+", "-", zone_id) or "zona"
                     save_geometry(config_path, camera_id, zone={
-                        "id": zone_id, "points": normalize(points, vw, vh), "staff": staff})
+                        "id": zone_id, "points": normalize(points, vw, vh),
+                        "staff": staff, "street": street})
                     saved.append(("zona", list(points)))
                 else:
                     message = "faltam pontos"
@@ -157,7 +159,7 @@ img.onload=()=>{c.width=img.width;c.height=img.height;draw();};img.src='/frame.j
 
 
 def make_server(image, config_path: Path, camera_id: str, host: str, port: int,
-                staff: bool = False):
+                staff: bool = False, street: bool = False):
     ok, jpeg = cv2.imencode(".jpg", image)
     assert ok
 
@@ -193,7 +195,8 @@ def make_server(image, config_path: Path, camera_id: str, host: str, port: int,
                 else:
                     zone_id = re.sub(r"[^A-Za-z0-9_-]+", "-", body.get("zone_id") or "") or "zona"
                     save_geometry(config_path, camera_id,
-                                  zone={"id": zone_id, "points": pts, "staff": staff})
+                                  zone={"id": zone_id, "points": pts, "staff": staff,
+                                        "street": street})
             except Exception as exc:
                 return self._reply(400, "text/plain; charset=utf-8", f"Erro: {exc}".encode())
             self._reply(200, "text/plain; charset=utf-8", "Salvo no config.yaml.".encode())
@@ -213,6 +216,8 @@ def main() -> None:
     parser.add_argument("--web", action="store_true", help="calibrar pelo navegador")
     parser.add_argument("--equipe", action="store_true",
                         help="as zonas salvas são de equipe (ex.: atrás do caixa)")
+    parser.add_argument("--vitrine", action="store_true",
+                        help="as zonas salvas são do lado de fora, para contar quem passa")
     parser.add_argument("--host", default="127.0.0.1",
                         help="use 0.0.0.0 só em rede confiável (não há senha)")
     parser.add_argument("--port", type=int, default=8090)
@@ -232,9 +237,9 @@ def main() -> None:
         sys.exit("não consegui obter imagem. Confira IP, senha e se o RTSP responde (tente no VLC).")
 
     if not args.web:
-        run_window(image, args.config, args.camera, args.equipe)
+        run_window(image, args.config, args.camera, args.equipe, args.vitrine)
         return
-    server = make_server(image, args.config, args.camera, args.host, args.port, args.equipe)
+    server = make_server(image, args.config, args.camera, args.host, args.port, args.equipe, args.vitrine)
     print(f"abra http://127.0.0.1:{args.port}  (Ctrl+C para sair)")
     try:
         server.serve_forever()

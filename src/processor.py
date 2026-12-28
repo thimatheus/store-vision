@@ -512,7 +512,8 @@ class Processor(threading.Thread):
                 "idle": bool(self.motion) and online and now >= state.active_until,
                 "calibrated": bool(cam.line or cam.zones),
                 "zones": [{"id": z.cfg.id, "name": z.cfg.name or z.cfg.id,
-                           "staff": z.cfg.staff, "current_s": round(z.current_s) if online else 0,
+                           "staff": z.cfg.staff, "street": z.cfg.street,
+                           "current_s": round(z.current_s) if online else 0,
                            "count": z.count if online else 0} for z in state.pipeline.zones],
             })
         return result

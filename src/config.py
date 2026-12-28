@@ -155,8 +155,15 @@ class ZoneConfig(Strict):
     min_dwell_s: float = Field(3.0, ge=0)
     exit_grace_s: float = Field(2.0, ge=0)
     staff: bool = False  # zona de equipe (ex.: atrás do caixa): quem fica nela é funcionário
+    street: bool = False  # zona fora da loja (corredor/calçada): conta quem passa na frente
     # Atrás de um balcão os pés não aparecem: use "center". None = o da câmera.
     anchor: Literal["bottom_center", "center"] | None = None
+
+    @model_validator(mode="after")
+    def _one_role(self):
+        if self.staff and self.street:
+            raise ValueError(f"zona '{self.id}': use staff ou street, não os dois")
+        return self
 
 
 class CameraConfig(Strict):
@@ -263,6 +270,9 @@ def save_geometry(path: str | Path, camera_id: str, line: dict | None = None,
             zones.append(existing)
             existing = zones[-1]
         existing["points"] = points
+        if zone.get("street"):
+            # Quem passa fica pouco tempo na imagem.
+            existing.update({"street": True, "min_dwell_s": 1, "exit_grace_s": 2})
         if zone.get("staff"):
             existing.update({"staff": True, "anchor": "center",
                              "min_dwell_s": 5, "exit_grace_s": 10})
