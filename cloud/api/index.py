@@ -173,10 +173,11 @@ def status():
         adjustments = conn.execute(
             "SELECT * FROM adjustments WHERE timestamp >= %s", since).fetchall()
         agent = conn.execute("SELECT * FROM agent WHERE id=1").fetchone()
-    cameras, seen_s, stale = [], None, True
+    cameras, seen_s, stale, fresh = [], None, True, False
     if agent:
         seen_s = round((now - from_iso(agent["seen"])).total_seconds())
         stale = seen_s > agent["heartbeat_s"] * 2 + 60
+        fresh = seen_s <= agent["heartbeat_s"] + 60
         cameras = json.loads(agent["cameras"])
         if stale:  # informação velha não pode aparecer como "online"
             for camera in cameras:
@@ -184,7 +185,8 @@ def status():
     return {"store_id": agent["store_id"] if agent else "sem dados ainda",
             "debug_stream": False, "refresh_s": 30, "cameras": cameras,
             "summary": summarize(events, adjustments, tz, start),
-            "agent": {"seen_s": seen_s, "stale": stale}}
+            # "fresh": o último envio está em dia, e o painel pode seguir contando o tempo.
+            "agent": {"seen_s": seen_s, "stale": stale, "fresh": fresh}}
 
 
 class Occupancy(BaseModel):

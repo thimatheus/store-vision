@@ -151,12 +151,14 @@ async function refresh() {
           staffZones++;
           const t = d.summary.staff_dwell.find(x => x.camera_id === c.id && x.zone_id === z.id)
             || { total_s: 0, periods: 0, max_s: 0 };
+          // A loja só envia quando algo muda: enquanto há alguém, o tempo segue correndo aqui.
+          const now = z.count ? z.current_s + (d.agent && d.agent.fresh ? d.agent.seen_s : 0) : 0;
           const line = $('staffzones').insertRow();
           cell(line, `${c.name} / ${z.name}`);
-          cell(line, z.count ? 'no caixa há ' + duration(z.current_s) : 'ninguém no caixa');
-          cell(line, duration(t.total_s + z.current_s));
-          cell(line, t.periods + (z.current_s ? 1 : 0));
-          cell(line, duration(Math.max(t.max_s, z.current_s)));
+          cell(line, z.count ? 'no caixa há ' + duration(now) : 'ninguém no caixa');
+          cell(line, duration(t.total_s + now));
+          cell(line, t.periods + (now ? 1 : 0));
+          cell(line, duration(Math.max(t.max_s, now)));
           continue;
         }
         if (z.street) continue;

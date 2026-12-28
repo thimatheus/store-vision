@@ -181,6 +181,11 @@ class DwellTracker:
         return [(tid, duration, visit.confidence)] if duration >= self.cfg.min_dwell_s else []
 
     @property
+    def occupied(self) -> bool:
+        """Zona de equipe com alguém, já contando a tolerância de saída."""
+        return self._session is not None
+
+    @property
     def current_s(self) -> float:
         visit = self._session[1] if self._session else None
         return visit.last_inside - visit.entered if visit else 0.0
@@ -316,7 +321,14 @@ class CameraPipeline:
         self.staff.update(image, tracked, now)
         # Zonas antes da linha: quem está na zona de equipe já cruza como funcionário.
         for zone in self.zones:
+            occupied, lasted = zone.occupied, zone.current_s
             self._store_dwell(zone, zone.update(tracked, now))
+            if zone.cfg.staff and zone.occupied != occupied:
+                if zone.occupied:
+                    log.info("[%s] %s: alguém no caixa", self.cam.id, zone.cfg.id)
+                else:
+                    log.info("[%s] %s: caixa vazio (ficou %d min %02d s)",
+                             self.cam.id, zone.cfg.id, *divmod(int(lasted), 60))
             if zone.cfg.staff:
                 for tid in set(zone.settled()) - self.zone_staff:
                     self.zone_staff.add(tid)
