@@ -124,3 +124,29 @@ def summarize(events, adjustments, tz: str, start: datetime, now: datetime | Non
                          "total_s": round(sum(v)), "max_s": round(max(v))}
                         for (c, z), v in staff_dwell.items()],
     }
+
+
+def history(events, tz: str, reset_hhmm: str, street_zones: set, now: datetime) -> list[dict]:
+    """Um resumo por dia de operação, do mais recente para o mais antigo."""
+    days: dict[datetime, list] = {}
+    for row in events:
+        start = business_day_start(from_iso(row["timestamp"]), tz, reset_hhmm)
+        days.setdefault(start, []).append(row)
+    result = []
+    for start in sorted(days, reverse=True):
+        end = min(now, start + timedelta(hours=23, minutes=59, seconds=59))
+        day = summarize(days[start], [], tz, start, end)
+        passers = [0] * 24
+        for zone in day["dwell"]:
+            if (zone["camera_id"], zone["zone_id"]) in street_zones:
+                passers = [a + b for a, b in zip(passers, zone["hourly"])]
+        busiest = day["busiest"]
+        result.append({
+            "date": start.date().isoformat(), "entries": day["entries"], "exits": day["exits"],
+            "passersby": sum(passers), "visit_s": day["visit"]["avg_s"] if day["visit"] else None,
+            "busiest_hour": busiest["hours"][0] if busiest else None,
+            "register_s": sum(z["total_s"] for z in day["staff_dwell"]),
+            "hours": [h["hour"] for h in day["hourly"]],
+            "hourly_in": [h["in"] for h in day["hourly"]], "hourly_passers": passers,
+        })
+    return result

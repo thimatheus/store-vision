@@ -10,7 +10,7 @@ import json
 import os
 import secrets
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Literal
 from urllib.parse import parse_qsl, urlencode
@@ -24,7 +24,7 @@ from pydantic import BaseModel, Field
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from summary import business_day_start, from_iso, summarize, to_iso  # noqa: E402
+from summary import business_day_start, from_iso, history, summarize, to_iso  # noqa: E402
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS events (
@@ -187,6 +187,22 @@ def status():
             "summary": summarize(events, adjustments, tz, start),
             # "fresh": o último envio está em dia, e o painel pode seguir contando o tempo.
             "agent": {"seen_s": seen_s, "stale": stale, "fresh": fresh}}
+
+
+@app.get("/api/history")
+def days_history(days: int = 30):
+    days = min(max(days, 1), 90)
+    tz = os.environ.get("STORE_TIMEZONE", "America/Sao_Paulo")
+    reset = os.environ.get("DAILY_RESET_TIME", "04:00")
+    now = datetime.now(timezone.utc)
+    since = business_day_start(now, tz, reset) - timedelta(days=days - 1)
+    with database() as conn:
+        events = conn.execute("SELECT * FROM events WHERE timestamp >= %s",
+                              (to_iso(since),)).fetchall()
+        agent = conn.execute("SELECT cameras FROM agent WHERE id=1").fetchone()
+    street = {(c["id"], z["id"]) for c in (json.loads(agent["cameras"]) if agent else [])
+              for z in c.get("zones", []) if z.get("street")}
+    return {"days": history(events, tz, reset, street, now)}
 
 
 class Occupancy(BaseModel):

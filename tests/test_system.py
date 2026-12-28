@@ -528,3 +528,20 @@ def test_quick_return_cancels_the_false_exit(tmp_path):
     pipe._cross("out", 72, 0.9, 310.0)
     pipe.flush()                              # nada se perde ao encerrar
     assert rows() == ["in", "out", "in", "out"]
+
+
+def test_history_groups_events_by_business_day():
+    from cloud.summary import history
+
+    tz = ZoneInfo("America/Sao_Paulo")
+    at = lambda day, hour: datetime(2026, 1, day, hour, 0, tzinfo=tz)
+    event = lambda when, kind, zone=None: {"timestamp": to_iso(when), "evento": kind,
+                                           "is_staff": 0, "camera_id": "e", "zone_id": zone,
+                                           "duration_s": 2.0 if zone else None}
+    events = [event(at(5, 10), "in"), event(at(5, 10), "zone_dwell", "corredor"),
+              event(at(6, 2), "out"),          # madrugada: ainda é o dia 5
+              event(at(6, 11), "in"), event(at(6, 11), "in")]
+    today, before = history(events, "America/Sao_Paulo", "04:00", {("e", "corredor")}, at(6, 15))
+    assert (today["date"], today["entries"], today["passersby"]) == ("2026-01-06", 2, 0)
+    assert (before["date"], before["entries"], before["exits"]) == ("2026-01-05", 1, 1)
+    assert before["passersby"] == 1 and before["busiest_hour"] == 10
