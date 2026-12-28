@@ -139,9 +139,11 @@ class DwellTracker:
         self._visits: dict[int, _Visit] = {}
         # Zona de equipe mede o tempo com alguém presente, mesmo que o ID troque.
         self._session: tuple[int, _Visit] | None = None
+        self._hits = 0  # quadros com presença na sessão: um só pode ser engano do modelo
         self.count = 0
 
-    def update(self, detections: sv.Detections, now: float) -> list[tuple[int, float, float]]:
+    def update(self, detections: sv.Detections, now: float,
+               raw: sv.Detections | None = None) -> list[tuple[int, float, float]]:
         """Retorna [(track_id, duração_s, confiança)] das visitas encerradas."""
         inside = np.zeros(0, dtype=bool)
         if len(detections) and detections.tracker_id is not None:
@@ -156,17 +158,33 @@ class DwellTracker:
             else:
                 visit.last_inside = now
                 visit.confidence = max(visit.confidence, conf)
-            if self.cfg.staff:
-                if self._session is None:
-                    self._session = (tid, _Visit(now, now, conf))
-                self._session[1].last_inside = now
         closed = self._close(lambda v: now - v.last_inside > self.cfg.exit_grace_s)
         if not self.cfg.staff:
             return closed
-        session = self._session
-        if session and now - session[1].last_inside > self.cfg.exit_grace_s:
-            return self._end_session()
-        return []
+        return self._update_session(detections, inside, detections if raw is None else raw, now)
+
+    def _update_session(self, tracked, inside, raw, now: float) -> list[tuple[int, float, float]]:
+        """Presença na zona de equipe, pelas detecções cruas: não exige rastreamento."""
+        ended = []
+        if self._session and now - self._session[1].last_inside > self.cfg.exit_grace_s:
+            ended = self._end_session()
+        present = np.zeros(0, dtype=bool)
+        if len(raw):
+            present = self.zone.trigger(raw)
+            if raw.confidence is not None:
+                present &= raw.confidence >= self.cfg.presence_confidence
+        if present.any():
+            conf = float(raw.confidence[present].max()) if raw.confidence is not None else 0.0
+            if self._session is None:
+                tid = int(tracked.tracker_id[inside][0]) if inside.any() else 0
+                self._session, self._hits = (tid, _Visit(now, now, conf)), 0
+            self._hits += 1
+            visit = self._session[1]
+            visit.last_inside = now
+            visit.confidence = max(visit.confidence, conf)
+        # Dentro da tolerância o caixa continua ocupado, mesmo num quadro sem detecção.
+        self.count = max(int(present.sum()), 1) if self.occupied else 0
+        return ended
 
     def flush(self) -> list[tuple[int, float, float]]:
         self.count = 0
@@ -183,11 +201,11 @@ class DwellTracker:
     @property
     def occupied(self) -> bool:
         """Zona de equipe com alguém, já contando a tolerância de saída."""
-        return self._session is not None
+        return self._session is not None and self._hits >= 2
 
     @property
     def current_s(self) -> float:
-        visit = self._session[1] if self._session else None
+        visit = self._session[1] if self.occupied else None
         return visit.last_inside - visit.entered if visit else 0.0
 
     def settled(self) -> list[int]:
@@ -322,7 +340,7 @@ class CameraPipeline:
         # Zonas antes da linha: quem está na zona de equipe já cruza como funcionário.
         for zone in self.zones:
             occupied, lasted = zone.occupied, zone.current_s
-            self._store_dwell(zone, zone.update(tracked, now))
+            self._store_dwell(zone, zone.update(tracked, now, detections))
             if zone.cfg.staff and zone.occupied != occupied:
                 if zone.occupied:
                     log.info("[%s] %s: alguém no caixa", self.cam.id, zone.cfg.id)

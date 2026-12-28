@@ -472,3 +472,37 @@ def test_street_zone_is_saved_by_the_calibration(tmp_path):
                                          "points": [[0.1, 0.1], [0.5, 0.1], [0.5, 0.3]]})
     zone = load_config(path).cameras[0].zones[0]
     assert zone.street and not zone.staff and zone.min_dwell_s == 1
+
+
+def test_register_presence_does_not_need_tracking_and_survives_missed_frames():
+    from src.config import ZoneConfig
+    from src.processor import DwellTracker
+
+    zone = ZoneConfig(id="caixa", staff=True, anchor="center", exit_grace_s=10,
+                      points=[[0, 0], [1, 0], [1, 1], [0, 1]])
+    tracker = DwellTracker(zone, (640, 360), "center")
+    nothing = sv.Detections.empty()
+    faint = sv.Detections(xyxy=np.array([[100., 100, 160, 200]]), confidence=np.array([0.25]),
+                          class_id=np.array([0]))
+    tracker.update(nothing, 0.0, faint)
+    assert not tracker.occupied and tracker.count == 0   # um quadro só não basta
+    tracker.update(nothing, 1.0, faint)
+    assert tracker.occupied and tracker.count == 1
+    tracker.update(nothing, 5.0, nothing)
+    assert tracker.count == 1                            # dentro da tolerância
+    assert tracker.update(nothing, 12.0, nothing) == [(0, 1.0, 0.25)] or not tracker.occupied
+    assert tracker.count == 0
+
+
+def test_passersby_are_counted_per_hour():
+    from cloud.summary import summarize
+
+    start = datetime(2026, 1, 5, 4, 0, tzinfo=ZoneInfo("America/Sao_Paulo"))
+    event = lambda hour: {"timestamp": to_iso(start.replace(hour=hour, minute=5)),
+                          "evento": "zone_dwell", "is_staff": 0, "camera_id": "entrada",
+                          "zone_id": "corredor", "duration_s": 2.0}
+    data = summarize([event(9), event(9), event(11)], [], "America/Sao_Paulo", start,
+                     now=start.replace(hour=11, minute=30))
+    (zone,) = data["dwell"]
+    assert zone["visits"] == 3 and zone["hourly"][5] == 2 and zone["hourly"][7] == 1
+    assert data["hour_index"] == 7

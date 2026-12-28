@@ -54,19 +54,21 @@ def main() -> None:
         print("nenhuma pessoa detectada")
     for i, (box, conf) in enumerate(zip(detections.xyxy, detections.confidence), 1):
         x1, y1, x2, y2 = (int(v) for v in box)
-        inside = []
+        inside, at_register = [], False
         for zone, polygon in zones:
             anchor = zone.anchor or cam.anchor
             point = ((x1 + x2) // 2, (y1 + y2) // 2 if anchor == "center" else y2)
             cv2.circle(canvas, point, 4, (0, 0, 255), -1)
             if cv2.pointPolygonTest(polygon, (float(point[0]), float(point[1])), False) >= 0:
                 inside.append(zone.id)
+                at_register |= zone.staff and conf >= zone.presence_confidence
         color = (0, 200, 0) if conf >= TRACKING_MIN else (0, 0, 255)
         cv2.rectangle(canvas, (x1, y1), (x2, y2), color, 2)
         cv2.putText(canvas, f"{i}: {conf:.0%}", (x1, max(15, y1 - 5)),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 2)
         print(f"pessoa {i}: certeza {conf:.0%}"
-              + ("" if conf >= TRACKING_MIN else " (BAIXA: não é acompanhada)")
+              + (" (conta como presença no caixa)" if at_register
+                 else "" if conf >= TRACKING_MIN else " (BAIXA: não é acompanhada)")
               + f" | {'na zona ' + ', '.join(inside) if inside else 'fora das zonas'}")
     Path("data").mkdir(exist_ok=True)
     out = Path("data") / f"zona_{cam.id}.jpg"

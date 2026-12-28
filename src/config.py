@@ -155,6 +155,9 @@ class ZoneConfig(Strict):
     min_dwell_s: float = Field(3.0, ge=0)
     exit_grace_s: float = Field(2.0, ge=0)
     staff: bool = False  # zona de equipe (ex.: atrás do caixa): quem fica nela é funcionário
+    # Certeza mínima para considerar alguém presente numa zona de equipe. É menor que a do
+    # rastreamento porque atrás do balcão a pessoa aparece só em parte.
+    presence_confidence: float = Field(0.2, ge=0.05, le=0.9)
     street: bool = False  # zona fora da loja (corredor/calçada): conta quem passa na frente
     # Atrás de um balcão os pés não aparecem: use "center". None = o da câmera.
     anchor: Literal["bottom_center", "center"] | None = None

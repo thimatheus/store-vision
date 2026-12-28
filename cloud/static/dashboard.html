@@ -38,9 +38,11 @@
 </div>
 <div class="kpis">
   <div class="card kpi">Tempo médio de visita<b id="visit">–</b><span class="muted" id="visitn"></span></div>
+  <div class="card kpi" id="passcard" hidden>Passantes na frente da loja<b id="passtotal">–</b><span class="muted" id="passrate"></span></div>
   <div class="card kpi" id="streetcard" hidden>Atração da vitrine<b id="attract">–</b><span class="muted" id="passers"></span></div>
 </div>
 <div class="card"><h2>Movimento por hora</h2><div style="height:260px"><canvas id="chart"></canvas></div></div>
+<div class="card" id="passchartcard" hidden><h2>Passantes por hora</h2><div style="height:220px"><canvas id="passchart"></canvas></div></div>
 <div class="card scroll"><h2>Câmeras</h2>
   <table><thead><tr><th>Câmera</th><th>Status</th><th>FPS (meta)</th><th>Inferência</th><th>Último frame</th><th>Reconexões</th><th>Pessoas</th></tr></thead>
   <tbody id="cams"></tbody></table>
@@ -60,7 +62,7 @@
 <script src="/static/chart.js"></script>
 <script>
 const $ = id => document.getElementById(id);
-let chart, occupancy = 0;
+let chart, passChart, occupancy = 0;
 function cell(row, text, cls) {
   const td = row.insertCell(); td.textContent = text; if (cls) td.className = cls; return td;
 }
@@ -69,6 +71,12 @@ function duration(s) {
   if (s < 60) return s + ' s';
   const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60);
   return h ? `${h} h ${m} min` : `${m} min ${s % 60} s`;
+}
+function drawPassers(labels, values) {
+  const data = { labels, datasets: [{ label: 'Passantes', data: values, backgroundColor: '#8b5cf6' }] };
+  if (passChart) { passChart.data = data; passChart.update('none'); return; }
+  passChart = new Chart($('passchart'), { type: 'bar', data, options: { maintainAspectRatio: false, animation: false,
+    plugins: { legend: { display: false } }, scales: { y: { beginAtZero: true, ticks: { precision: 0 } } } } });
 }
 function showHour(id, info) {
   const two = n => String(n).padStart(2, '0') + 'h';
@@ -126,16 +134,25 @@ async function refresh() {
     $('visit').textContent = visit ? duration(visit.avg_s) : '–';
     $('visitn').textContent = visit ? `estimado, com base em ${visit.visits} saídas` : 'ainda sem dados suficientes';
     let passers = 0, hasStreet = false;
+    const byHour = Array(24).fill(0);
     for (const c of d.cameras) for (const z of c.zones) if (z.street) {
       hasStreet = true;
       const found = d.summary.dwell.find(x => x.camera_id === c.id && x.zone_id === z.id);
       passers += found ? found.visits : 0;
+      if (found) found.hourly.forEach((n, i) => byHour[i] += n);
     }
     $('streetcard').hidden = !hasStreet;
+    $('passcard').hidden = !hasStreet;
+    $('passchartcard').hidden = !hasStreet;
+    const first = byHour.findIndex(n => n), hours = first < 0 ? 0 : d.summary.hour_index - first + 1;
+    $('passtotal').textContent = passers;
+    $('passrate').textContent = hours > 0
+      ? `${byHour[d.summary.hour_index]} nesta hora · média de ${Math.round(passers / hours)} por hora` : '';
     // Quem passa longe da zona e entra pode levar a mais de 100%: é uma estimativa.
     $('attract').textContent = passers ? Math.min(100, Math.round(100 * d.summary.entries / passers)) + '%' : '–';
     $('passers').textContent = `${d.summary.entries} entradas para ${passers} que passaram na frente`;
     draw(d.summary.hourly);
+    if (hasStreet) drawPassers(d.summary.hourly.map(h => String(h.hour).padStart(2, '0') + 'h'), byHour);
     $('cams').replaceChildren(); $('zones').replaceChildren(); $('staffzones').replaceChildren();
     let zones = 0, staffZones = 0;
     for (const c of d.cameras) {

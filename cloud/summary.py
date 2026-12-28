@@ -80,6 +80,9 @@ def summarize(events, adjustments, tz: str, start: datetime, now: datetime | Non
     staff_dwell: dict[tuple[str, str], list[float]] = {}
     entry_times: list[datetime] = []
     crossings: list[tuple[str, datetime]] = []
+    now = now or datetime.now(timezone.utc)
+    hour_index = lambda moment: int((moment - start).total_seconds() // 3600) % 24
+    dwell_hourly: dict[tuple[str, str], list[int]] = {}
     # Ordem cronológica com piso em zero a cada passo: uma saída a mais
     # não deixa a lotação "devendo" para as próximas entradas.
     timeline = sorted([(r["timestamp"], 0, r) for r in events] +
@@ -91,7 +94,10 @@ def summarize(events, adjustments, tz: str, start: datetime, now: datetime | Non
             continue
         if row["evento"] == "zone_dwell":
             group = staff_dwell if row["is_staff"] else dwell
-            group.setdefault((row["camera_id"], row["zone_id"]), []).append(row["duration_s"])
+            key = (row["camera_id"], row["zone_id"])
+            group.setdefault(key, []).append(row["duration_s"])
+            if not row["is_staff"]:
+                dwell_hourly.setdefault(key, [0] * 24)[hour_index(from_iso(stamp))] += 1
             continue
         if row["is_staff"]:  # funcionários ficam fora dos totais de clientes
             staff_entries += row["evento"] == "in"
@@ -108,11 +114,12 @@ def summarize(events, adjustments, tz: str, start: datetime, now: datetime | Non
             occupancy = max(0, occupancy - 1)
     return {
         "visit": average_visit(crossings),
-        **rhythm(entry_times, hourly, start, now or datetime.now(timezone.utc)),
+        **rhythm(entry_times, hourly, start, now),
+        "hour_index": hour_index(now),
         "since": start.isoformat(), "entries": entries, "exits": exits,
         "occupancy": occupancy, "hourly": hourly, "staff_entries": staff_entries,
         "dwell": [{"camera_id": c, "zone_id": z, "visits": len(v),
-                   "avg_s": round(sum(v) / len(v), 1)} for (c, z), v in dwell.items()],
+                   "avg_s": round(sum(v) / len(v), 1), "hourly": dwell_hourly[(c, z)]} for (c, z), v in dwell.items()],
         "staff_dwell": [{"camera_id": c, "zone_id": z, "periods": len(v),
                          "total_s": round(sum(v)), "max_s": round(max(v))}
                         for (c, z), v in staff_dwell.items()],
