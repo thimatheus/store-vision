@@ -28,6 +28,8 @@ motion:                          # economiza processador com a imagem parada
   idle_fps: 1                    # análises por segundo sem movimento
   min_area: 0.004                # fração da imagem que precisa mudar (menor = mais sensível)
   hold_s: 3                      # continua no ritmo normal depois do movimento
+  near_only: true                # só olha perto da linha e das zonas (ignora rua/corredor)
+  margin: 0.08                   # folga em volta delas, em fração da imagem
 
 counting:
   dead_band: 0.02                # faixa morta em volta da linha (fração da altura)

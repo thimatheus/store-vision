@@ -222,7 +222,9 @@ saindo da loja. O vídeo de diagnóstico só existe no painel local: para usá-l
 ## Consumo de processador
 
 Com `motion.enabled: true` (padrão), a análise roda em `target_fps` enquanto a imagem muda e
-cai para `idle_fps` quando está parada. Se pessoas em movimento demorarem a ser percebidas,
+cai para `idle_fps` quando está parada.
+Só conta o movimento perto da linha e das zonas desenhadas (`near_only`, `margin`), para que
+gente passando na rua ou no corredor não mantenha o consumo alto. Se pessoas em movimento demorarem a ser percebidas,
 reduza `min_area`; se nunca ficar parado (porta com rua ao fundo, reflexos, TV), aumente.
 
 ## Zona de equipe (atrás do caixa)

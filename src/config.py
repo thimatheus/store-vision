@@ -66,6 +66,9 @@ class MotionConfig(Strict):
     idle_fps: float = Field(1.0, ge=0.5, le=5)     # ritmo com a imagem parada
     min_area: float = Field(0.004, gt=0, le=0.5)   # fração da imagem que precisa mudar
     hold_s: float = Field(3.0, ge=0.5)             # segue no ritmo normal após o movimento
+    # Só olha movimento perto da linha e das zonas: ignora rua/corredor no resto da imagem.
+    near_only: bool = True
+    margin: float = Field(0.08, ge=0, le=0.5)      # folga em volta, em fração da imagem
 
 
 class CountingConfig(Strict):

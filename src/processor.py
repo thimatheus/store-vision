@@ -360,9 +360,27 @@ class CameraPipeline:
 class MotionGate:
     """Compara uma miniatura em cinza com um fundo que se atualiza aos poucos."""
 
-    def __init__(self, min_area: float):
+    def __init__(self, min_area: float, boxes: list[tuple] | None = None):
         self.min_area = min_area
         self._background = None
+        self._mask = None
+        if boxes:
+            self._mask = np.zeros((90, 160), bool)
+            for x0, y0, x1, y1 in boxes:
+                self._mask[max(0, int(y0 * 90)):int(np.ceil(y1 * 90)),
+                           max(0, int(x0 * 160)):int(np.ceil(x1 * 160))] = True
+
+    @staticmethod
+    def boxes_for(cam, margin: float) -> list[tuple]:
+        """Retângulos (frações da imagem) em volta da linha e de cada zona."""
+        shapes = [z.points for z in cam.zones]
+        if cam.line:
+            shapes.append([cam.line.start, cam.line.end])
+        boxes = []
+        for points in shapes:
+            xs, ys = [p[0] for p in points], [p[1] for p in points]
+            boxes.append((min(xs) - margin, min(ys) - margin, max(xs) + margin, max(ys) + margin))
+        return boxes
 
     def moving(self, image) -> bool:
         small = cv2.resize(image, (160, 90), interpolation=cv2.INTER_AREA)
@@ -372,6 +390,9 @@ class MotionGate:
             return True
         changed = cv2.absdiff(gray, cv2.convertScaleAbs(self._background)) > 18
         cv2.accumulateWeighted(gray, self._background, 0.2)
+        if self._mask is not None:
+            changed = changed & self._mask
+        # Fração da imagem inteira: a sensibilidade não depende do tamanho da região.
         return float(np.count_nonzero(changed)) / changed.size >= self.min_area
 
 
@@ -403,7 +424,10 @@ class Processor(threading.Thread):
         self.motion = motion if motion and motion.enabled else None
         if self.motion:
             for state in self.cameras.values():
-                state.gate = MotionGate(self.motion.min_area)
+                cam = state.pipeline.cam
+                state.gate = MotionGate(
+                    self.motion.min_area,
+                    MotionGate.boxes_for(cam, self.motion.margin) if self.motion.near_only else None)
         self.stop_event = threading.Event()
         self.heartbeat = time.monotonic()
 

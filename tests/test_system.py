@@ -417,3 +417,18 @@ def test_motion_gate_saves_inference_only_while_still(tmp_path):
     assert run(2.0) <= 6 and processor.status()[0]["idle"]
     reader.moving = True
     assert run(1.0) >= 14 and not processor.status()[0]["idle"]
+
+
+def test_motion_outside_line_and_zones_is_ignored():
+    from src.processor import MotionGate
+
+    cam = CameraConfig(id="porta", url="x://y",
+                       line={"start": [0.3, 0.4], "end": [0.5, 0.5], "inside_point": [0.35, 0.7]})
+    gate = MotionGate(0.004, MotionGate.boxes_for(cam, 0.08))
+    still = np.full((360, 640, 3), 120, np.uint8)
+    gate.moving(still)
+    corridor, door = still.copy(), still.copy()
+    corridor[10:90, 450:600] = 250      # longe da linha
+    door[120:220, 220:300] = 250        # em cima dela
+    assert not gate.moving(corridor)
+    assert gate.moving(door)
