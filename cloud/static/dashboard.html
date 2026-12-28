@@ -26,6 +26,7 @@
 <body>
 <h1>store-vision <span class="muted" id="store"></span></h1>
 <div id="error" role="alert"></div>
+<div class="card" id="linkcard" hidden><b id="linkstate"></b> <span class="muted" id="linkinfo"></span></div>
 <div class="kpis">
   <div class="card kpi">Entradas de clientes<b id="in">–</b><span class="muted" id="staff"></span></div>
   <div class="card kpi">Saídas de clientes<b id="out">–</b></div>
@@ -121,6 +122,16 @@ async function loadHistory() {
   }
   $('historycard').hidden = !days.length;
 }
+function showLink(agent) {
+  if (!agent) return;   // painel local: não há envio para acompanhar
+  $('linkcard').hidden = false;
+  const when = agent.seen && new Date(agent.seen).toLocaleString('pt-BR', { dateStyle: 'short', timeStyle: 'medium' });
+  $('linkstate').className = agent.stale ? 'off' : 'on';
+  $('linkstate').textContent = !agent.stale ? '● Coletando'
+    : agent.seen ? `● Sem receber dados há ${duration(agent.seen_s)}` : '● O computador da loja ainda não enviou dados';
+  $('linkinfo').textContent = !when ? '' : `Última atualização: ${when}`
+    + (agent.stale ? ' · computador desligado, programa parado ou sem internet' : '');
+}
 function showHour(id, info) {
   const two = n => String(n).padStart(2, '0') + 'h';
   $(id).textContent = info ? `${two(info.hours[0])}–${two((info.hours[0] + 1) % 24)}` : '–';
@@ -157,10 +168,7 @@ async function refresh() {
     if (!response.ok) throw new Error('HTTP ' + response.status);
     const d = await response.json();
     $('error').textContent = '';
-    if (d.agent && d.agent.stale) {
-      $('error').textContent = d.agent.seen_s == null ? 'O computador da loja ainda não enviou dados.'
-        : `O computador da loja não envia dados há ${duration(d.agent.seen_s)}. Os números podem estar incompletos.`;
-    }
+    showLink(d.agent);
     period = (d.refresh_s || 3) * 1000;
     $('store').textContent = d.store_id;
     $('in').textContent = d.summary.entries;

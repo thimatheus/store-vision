@@ -176,8 +176,9 @@ def status():
     cameras, seen_s, stale, fresh = [], None, True, False
     if agent:
         seen_s = round((now - from_iso(agent["seen"])).total_seconds())
-        stale = seen_s > agent["heartbeat_s"] * 2 + 60
-        fresh = seen_s <= agent["heartbeat_s"] + 60
+        # A loja envia pelo menos a cada heartbeat_s: passou disso, algo está errado.
+        stale = seen_s > agent["heartbeat_s"] + 90
+        fresh = not stale
         cameras = json.loads(agent["cameras"])
         if stale:  # informação velha não pode aparecer como "online"
             for camera in cameras:
@@ -186,7 +187,8 @@ def status():
             "debug_stream": False, "refresh_s": 30, "cameras": cameras,
             "summary": summarize(events, adjustments, tz, start),
             # "fresh": o último envio está em dia, e o painel pode seguir contando o tempo.
-            "agent": {"seen_s": seen_s, "stale": stale, "fresh": fresh}}
+            "agent": {"seen": agent["seen"] if agent else None, "seen_s": seen_s,
+                      "stale": stale, "fresh": fresh}}
 
 
 @app.get("/api/history")
