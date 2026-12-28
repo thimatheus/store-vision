@@ -31,7 +31,15 @@ CREATE TABLE IF NOT EXISTS adjustments (
     timestamp TEXT NOT NULL,
     occupancy INTEGER NOT NULL
 );
+-- Períodos em que o sistema esteve coletando (para mostrar as falhas no histórico).
+CREATE TABLE IF NOT EXISTS coverage (
+    start     TEXT PRIMARY KEY,
+    "end"     TEXT NOT NULL,
+    cloud_end TEXT                         -- até onde a nuvem já recebeu
+);
 """
+
+COVERAGE_GAP_S = 90  # mais que isso sem registro abre um novo período
 
 FIELDS = ("event_uuid", "timestamp", "camera_id", "evento", "track_id",
           "confianca", "zone_id", "duration_s", "is_staff")
@@ -116,6 +124,31 @@ class Database:
                 "AND is_staff=0 AND timestamp >= ?",
                 (camera_id, int(track_id), to_iso(since))).rowcount
 
+    def touch_coverage(self, now: datetime | None = None) -> None:
+        """Registra que o sistema está coletando agora: estende o período ou abre outro."""
+        now = now or datetime.now(timezone.utc)
+        with self._lock, self._conn:
+            last = self._conn.execute(
+                'SELECT start, "end" FROM coverage ORDER BY start DESC LIMIT 1').fetchone()
+            if last and 0 <= (now - from_iso(last["end"])).total_seconds() <= COVERAGE_GAP_S:
+                self._conn.execute('UPDATE coverage SET "end"=? WHERE start=?',
+                                   (to_iso(now), last["start"]))
+            else:
+                self._conn.execute('INSERT OR REPLACE INTO coverage (start, "end") VALUES (?,?)',
+                                   (to_iso(now), to_iso(now)))
+
+    def fetch_coverage_unsent(self, limit: int = 500) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute(
+                'SELECT start, "end" FROM coverage WHERE cloud_end IS NULL OR cloud_end < "end" '
+                "ORDER BY start LIMIT ?", (limit,)).fetchall()
+        return [dict(r) for r in rows]
+
+    def mark_coverage_sent(self, rows: list[dict]) -> None:
+        with self._lock, self._conn:
+            self._conn.executemany("UPDATE coverage SET cloud_end=? WHERE start=?",
+                                   [(r["end"], r["start"]) for r in rows])
+
     def set_occupancy(self, value: int, when: datetime | None = None) -> None:
         with self._lock, self._conn:
             self._conn.execute("INSERT INTO adjustments (timestamp, occupancy) VALUES (?,?)",
@@ -125,6 +158,7 @@ class Database:
         cutoff = to_iso(datetime.now(timezone.utc) - timedelta(days=retention_days))
         with self._lock, self._conn:
             self._conn.execute("DELETE FROM adjustments WHERE timestamp < ?", (cutoff,))
+            self._conn.execute('DELETE FROM coverage WHERE "end" < ?', (cutoff,))
             return self._conn.execute(
                 "DELETE FROM events WHERE synced=1 AND timestamp < ?", (cutoff,)).rowcount
 

@@ -219,6 +219,12 @@ O histórico já gravado sobe sozinho. O webhook do sistema de gestão (`sync`) 
 saindo da loja. O vídeo de diagnóstico só existe no painel local: para usá-lo, ligue
 `dashboard.enabled` temporariamente.
 
+## Tempo sem coleta
+
+O computador da loja registra quando esteve coletando (todas as câmeras de contagem online) e o
+histórico mostra quanto faltou em cada dia. Falta de internet não conta: os dados sobem depois.
+Defina `STORE_HOURS` na Vercel (ex.: `10:00-22:00`) para contar da abertura ao fechamento.
+
 ## Ícone na bandeja (Windows)
 
 Com o início automático, um ícone ao lado do relógio mostra o estado (verde: rodando; cinza:

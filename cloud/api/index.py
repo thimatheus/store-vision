@@ -40,6 +40,10 @@ CREATE TABLE IF NOT EXISTS events (
     is_staff   INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_events_ts ON events(timestamp);
+CREATE TABLE IF NOT EXISTS coverage (
+    store_id TEXT NOT NULL, start TEXT NOT NULL, "end" TEXT NOT NULL,
+    PRIMARY KEY (store_id, start)
+);
 CREATE TABLE IF NOT EXISTS adjustments (timestamp TEXT NOT NULL, occupancy INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS agent (
     id INTEGER PRIMARY KEY, store_id TEXT NOT NULL, seen TEXT NOT NULL,
@@ -132,11 +136,17 @@ class Event(BaseModel):
     is_staff: int = 0
 
 
+class Interval(BaseModel):
+    start: str = Field(pattern=r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}Z$")
+    end: str = Field(pattern=r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}Z$")
+
+
 class Ingest(BaseModel):
     store_id: str = Field(max_length=64)
     heartbeat_s: float = 600
     events: list[Event] = Field(default=[], max_length=1000)
     cameras: list[dict] = Field(default=[], max_length=32)
+    coverage: list[Interval] = Field(default=[], max_length=1000)
 
 
 @app.post("/api/ingest")
@@ -153,6 +163,12 @@ def ingest(body: Ingest):
                     [(e.event_uuid, body.store_id, e.timestamp, e.camera_id, e.evento,
                       e.track_id, e.confianca, e.zone_id, e.duration_s, e.is_staff)
                      for e in body.events])
+            if body.coverage:
+                cur.executemany(
+                    'INSERT INTO coverage (store_id, start, "end") VALUES (%s,%s,%s)'
+                    ' ON CONFLICT (store_id, start) DO UPDATE'
+                    ' SET "end" = GREATEST(coverage."end", EXCLUDED."end")',
+                    [(body.store_id, i.start, i.end) for i in body.coverage])
             cur.execute(
                 "INSERT INTO agent (id, store_id, seen, heartbeat_s, cameras)"
                 " VALUES (1,%s,%s,%s,%s) ON CONFLICT (id) DO UPDATE SET store_id=EXCLUDED.store_id,"
@@ -201,10 +217,20 @@ def days_history(days: int = 30):
     with database() as conn:
         events = conn.execute("SELECT * FROM events WHERE timestamp >= %s",
                               (to_iso(since),)).fetchall()
-        agent = conn.execute("SELECT cameras FROM agent WHERE id=1").fetchone()
+        coverage = conn.execute('SELECT start, "end" FROM coverage WHERE "end" >= %s',
+                                (to_iso(since),)).fetchall()
+        agent = conn.execute("SELECT * FROM agent WHERE id=1").fetchone()
     street = {(c["id"], z["id"]) for c in (json.loads(agent["cameras"]) if agent else [])
               for z in c.get("zones", []) if z.get("street")}
-    return {"days": history(events, tz, reset, street, now)}
+    # Ex.: STORE_HOURS=10:00-22:00
+    hours = os.environ.get("STORE_HOURS", "").replace(" ", "")
+    hours = tuple(hours.split("-")) if hours else None
+    # Com o envio em dia, o que falta depois do último sinal só ainda não chegou.
+    limit = now
+    if agent and (now - from_iso(agent["seen"])).total_seconds() <= agent["heartbeat_s"] + 90:
+        limit = from_iso(agent["seen"])
+    days_list = history(events, tz, reset, street, limit, coverage, hours, since)
+    return {"days": days_list, "store_hours": "-".join(hours) if hours else None}
 
 
 class Occupancy(BaseModel):

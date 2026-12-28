@@ -47,8 +47,9 @@
 <div class="card scroll" id="historycard" hidden>
   <h2>Histórico por dia <span class="muted">(últimos 30 dias · clique num dia para ver por hora)</span></h2>
   <button id="reload">Atualizar histórico</button>
-  <table><thead><tr><th>Dia</th><th>Entradas</th><th>Saídas</th><th>Passantes</th><th>Atração</th><th>Visita média</th><th>Hora de pico</th><th>Caixa atendido</th></tr></thead>
+  <table><thead><tr><th>Dia</th><th>Entradas</th><th>Saídas</th><th>Passantes</th><th>Atração</th><th>Visita média</th><th>Hora de pico</th><th>Caixa atendido</th><th>Coletou</th><th>Sem coleta</th></tr></thead>
   <tbody id="days"></tbody></table>
+  <div class="muted" id="hoursnote"></div>
   <div id="daybox" hidden><h2 id="daytitle" style="margin-top:16px"></h2><div style="height:220px"><canvas id="daychart"></canvas></div></div>
 </div>
 <div class="card scroll"><h2>Câmeras</h2>
@@ -108,7 +109,9 @@ function showDay(day) {
 async function loadHistory() {
   const response = await fetch('/api/history').catch(() => null);
   if (!response || !response.ok) return;   // o painel local não tem histórico
-  const { days } = await response.json();
+  const { days, store_hours } = await response.json();
+  $('hoursnote').textContent = store_hours ? `"Sem coleta" considera o horário da loja: ${store_hours}.`
+    : '"Sem coleta" conta só as interrupções entre a primeira e a última coleta de cada dia.';
   $('days').replaceChildren();
   for (const day of days) {
     const row = $('days').insertRow();
@@ -119,6 +122,12 @@ async function loadHistory() {
     cell(row, day.visit_s == null ? '–' : duration(day.visit_s));
     cell(row, day.busiest_hour == null ? '–' : String(day.busiest_hour).padStart(2, '0') + 'h');
     cell(row, day.register_s ? duration(day.register_s) : '–');
+    const c = day.collected;
+    cell(row, c.from ? `${c.from}–${c.to}` : '–');
+    // Interrupções de poucos minutos são reinícios; de um minuto para baixo, nem aparecem.
+    if (c.missing_s == null) cell(row, '–');
+    else if (c.missing_s < 60) cell(row, 'nenhum', 'on');
+    else cell(row, duration(c.missing_s), 'off');
   }
   $('historycard').hidden = !days.length;
 }

@@ -126,12 +126,62 @@ def summarize(events, adjustments, tz: str, start: datetime, now: datetime | Non
     }
 
 
-def history(events, tz: str, reset_hhmm: str, street_zones: set, now: datetime) -> list[dict]:
-    """Um resumo por dia de operação, do mais recente para o mais antigo."""
+def collection(intervals: list, start: datetime, limit: datetime, first_ever: datetime,
+               hours: tuple[str, str] | None) -> dict:
+    """Quanto do dia ficou sem coleta. intervals: [(início, fim)] já em datetime.
+
+    Com o horário da loja (hours), a falta é contada da abertura ao fechamento. Sem ele, só
+    os buracos entre a primeira e a última coleta do dia: não se sabe quando deveria começar.
+    """
+    day_end = start + timedelta(days=1)
+    clipped = sorted((max(a, start), min(b, day_end)) for a, b in intervals
+                     if b > start and a < day_end)
+    result = {"from": None, "to": None, "missing_s": None}
+    if clipped:
+        result["from"] = clipped[0][0].astimezone(start.tzinfo).strftime("%H:%M")
+        result["to"] = max(b for _, b in clipped).astimezone(start.tzinfo).strftime("%H:%M")
+    if hours:
+        def at(text):
+            hour, minute = map(int, text.split(":"))
+            moment = start.replace(hour=hour, minute=minute)
+            return moment if moment >= start else moment + timedelta(days=1)
+
+        # No primeiro dia registrado, o que veio antes da instalação não é falha.
+        opening = max(at(hours[0]), first_ever)
+        closing = min(at(hours[1]), limit)
+    elif clipped:
+        opening, closing = clipped[0][0], max(b for _, b in clipped)
+    else:
+        return result
+    missing, cursor = 0.0, opening
+    for a, b in clipped:
+        missing += max(0.0, (min(a, closing) - cursor).total_seconds())
+        cursor = max(cursor, b)
+    missing += max(0.0, (closing - cursor).total_seconds())
+    result["missing_s"] = round(missing)
+    return result
+
+
+def history(events, tz: str, reset_hhmm: str, street_zones: set, now: datetime,
+            coverage=(), hours: tuple[str, str] | None = None,
+            first_day: datetime | None = None) -> list[dict]:
+    """Um resumo por dia de operação, do mais recente para o mais antigo.
+
+    coverage: linhas com "start" e "end"; first_day: início do período consultado.
+    """
     days: dict[datetime, list] = {}
     for row in events:
         start = business_day_start(from_iso(row["timestamp"]), tz, reset_hhmm)
         days.setdefault(start, []).append(row)
+    intervals = [(from_iso(r["start"]), from_iso(r["end"])) for r in coverage]
+    first_ever = min((a for a, _ in intervals), default=None)
+    if first_ever:
+        # Depois que há registro, um dia sem nada também aparece: ficou sem coleta.
+        day = business_day_start(first_ever, tz, reset_hhmm)
+        day = max(day, first_day) if first_day else day
+        while day <= business_day_start(now, tz, reset_hhmm):
+            days.setdefault(day, [])
+            day += timedelta(days=1)
     result = []
     for start in sorted(days, reverse=True):
         end = min(now, start + timedelta(hours=23, minutes=59, seconds=59))
@@ -141,7 +191,11 @@ def history(events, tz: str, reset_hhmm: str, street_zones: set, now: datetime) 
             if (zone["camera_id"], zone["zone_id"]) in street_zones:
                 passers = [a + b for a, b in zip(passers, zone["hourly"])]
         busiest = day["busiest"]
+        collected = {"from": None, "to": None, "missing_s": None}
+        if first_ever and start >= business_day_start(first_ever, tz, reset_hhmm):
+            collected = collection(intervals, start, now, first_ever, hours)
         result.append({
+            "collected": collected,
             "date": start.date().isoformat(), "entries": day["entries"], "exits": day["exits"],
             "passersby": sum(passers), "visit_s": day["visit"]["avg_s"] if day["visit"] else None,
             "busiest_hour": busiest["hours"][0] if busiest else None,

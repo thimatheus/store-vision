@@ -164,12 +164,14 @@ class CloudWorker(threading.Thread):
         if (not events and shape == self._last_shape
                 and time.monotonic() - self._last_post < self.cfg.heartbeat_s):
             return 0
+        coverage = self.db.fetch_coverage_unsent()  # vai junto, sem provocar envio
         response = client.post(self.cfg.url.rstrip("/") + "/api/ingest", json={
             "store_id": self.store_id, "heartbeat_s": self.cfg.heartbeat_s,
-            "events": events, "cameras": cameras})
+            "events": events, "cameras": cameras, "coverage": coverage})
         if response.status_code != 200:
             raise RuntimeError(f"HTTP {response.status_code}")
         self.db.mark_synced(events, "cloud_synced")
+        self.db.mark_coverage_sent(coverage)
         self._last_post, self._last_shape = time.monotonic(), shape
         return len(events)
 

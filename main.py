@@ -7,6 +7,7 @@ import os
 import signal
 import sys
 import threading
+import time
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
@@ -111,7 +112,15 @@ def run(config_path: Path) -> int:
         log.info("no ar: enviando para %s", cfg.cloud.url)
 
     code = 0
+    watched = doors or {c.id for c in cameras}  # sem estas imagens, não há contagem
+    next_mark = 0.0
     while not stop.wait(1.0):
+        if time.monotonic() >= next_mark:
+            next_mark = time.monotonic() + 30
+            if watched <= {s["id"] for s in processor.status() if s["online"]}:
+                database.touch_coverage()
+            else:
+                next_mark = time.monotonic() + 5
         if stop_flag.exists():
             break
         dead = [t.name for t in threads if not t.is_alive()]

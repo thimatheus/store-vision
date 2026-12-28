@@ -545,3 +545,36 @@ def test_history_groups_events_by_business_day():
     assert (today["date"], today["entries"], today["passersby"]) == ("2026-01-06", 2, 0)
     assert (before["date"], before["entries"], before["exits"]) == ("2026-01-05", 1, 1)
     assert before["passersby"] == 1 and before["busiest_hour"] == 10
+
+
+def test_coverage_is_recorded_and_sent_until_it_stops_growing(tmp_path):
+    db = Database(tmp_path / "c.db")
+    base = datetime(2026, 1, 5, 12, 0, tzinfo=ZoneInfo("UTC"))
+    for seconds in (0, 30, 60, 600, 630):          # parou por 9 minutos
+        db.touch_coverage(base + timedelta(seconds=seconds))
+    rows = db.fetch_coverage_unsent()
+    assert [(r["start"], r["end"]) for r in rows] == [
+        (to_iso(base), to_iso(base + timedelta(seconds=60))),
+        (to_iso(base + timedelta(seconds=600)), to_iso(base + timedelta(seconds=630)))]
+    db.mark_coverage_sent(rows)
+    assert db.fetch_coverage_unsent() == []
+    db.touch_coverage(base + timedelta(seconds=660))
+    assert len(db.fetch_coverage_unsent()) == 1
+
+
+def test_history_shows_time_without_collection():
+    from cloud.summary import history
+
+    at = lambda day, hour, minute=0: datetime(2026, 1, day, hour, minute,
+                                              tzinfo=ZoneInfo("America/Sao_Paulo"))
+    span = lambda a, b: {"start": to_iso(a), "end": to_iso(b)}
+    coverage = [span(at(5, 10), at(5, 12)), span(at(5, 13), at(5, 21)),
+                span(at(7, 11), at(7, 15))]
+    args = ([], "America/Sao_Paulo", "04:00", set(), at(7, 15), coverage)
+    today, idle, first = history(*args)
+    assert first["collected"] == {"from": "10:00", "to": "21:00", "missing_s": 3600}
+    assert idle["date"] == "2026-01-06" and idle["collected"]["missing_s"] is None
+    today, idle, first = history(*args, hours=("10:00", "22:00"))
+    assert first["collected"]["missing_s"] == 2 * 3600      # 12-13h e 21-22h
+    assert idle["collected"]["missing_s"] == 12 * 3600      # dia inteiro desligado
+    assert today["collected"]["missing_s"] == 3600          # abriu 10h, ligou 11h
