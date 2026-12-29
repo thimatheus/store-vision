@@ -7,10 +7,12 @@ format=events: envia os eventos brutos em lote.
 from __future__ import annotations
 
 import asyncio
+import base64
 import logging
 import threading
 import time
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Callable
 from zoneinfo import ZoneInfo
 
@@ -197,6 +199,28 @@ class CloudWorker(threading.Thread):
         self._last_post, self._last_shape = time.monotonic(), shape
         return len(events)
 
+    def push_photos(self, client: httpx.Client, limit: int = 10,
+                    folder: Path = Path("data/cruzamentos")) -> int:
+        """Sobe as fotos de eventos já confirmados; a cópia local só sai depois do HTTP 200."""
+        sent = 0
+        for path in sorted(folder.glob("*__*.jpg")):
+            if sent >= limit:
+                break
+            event_uuid = path.stem.rsplit("__", 1)[1]
+            arrived = self.db.cloud_state(event_uuid)
+            if arrived is None and time.time() - path.stat().st_mtime > 3600:
+                path.unlink(missing_ok=True)  # o evento nunca foi gravado
+            if not arrived:
+                continue
+            response = client.post(self.cfg.url.rstrip("/") + "/api/photo", json={
+                "event_uuid": event_uuid,
+                "jpeg": base64.b64encode(path.read_bytes()).decode()})
+            if response.status_code != 200:
+                raise RuntimeError(f"HTTP {response.status_code}")
+            path.unlink(missing_ok=True)
+            sent += 1
+        return sent
+
     def run(self) -> None:
         failures = 0
         # Dá tempo de as câmeras conectarem.
@@ -208,6 +232,12 @@ class CloudWorker(threading.Thread):
                     if self.push(client) == 500:
                         wait = 0.1  # histórico acumulado
                     failures = 0
+                    if self.cfg.photos:
+                        try:  # falha de foto não pode atrasar a contagem
+                            self.push_photos(client)
+                        except Exception as exc:
+                            log.warning("envio de foto falhou (%s: %s)",
+                                        type(exc).__name__, str(exc)[:150])
                 except Exception as exc:
                     failures += 1
                     wait = min(self.cfg.interval_s * 2 ** min(failures, 6), 300)

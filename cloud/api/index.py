@@ -44,6 +44,9 @@ CREATE TABLE IF NOT EXISTS coverage (
     store_id TEXT NOT NULL, start TEXT NOT NULL, "end" TEXT NOT NULL,
     PRIMARY KEY (store_id, start)
 );
+CREATE TABLE IF NOT EXISTS photos (
+    event_uuid TEXT PRIMARY KEY, created TEXT NOT NULL, jpeg BYTEA NOT NULL
+);
 CREATE TABLE IF NOT EXISTS adjustments (timestamp TEXT NOT NULL, occupancy INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS agent (
     id INTEGER PRIMARY KEY, store_id TEXT NOT NULL, seen TEXT NOT NULL,
@@ -79,7 +82,8 @@ async def auth(request: Request, call_next):
     if path == "/healthz":
         return await call_next(request)
     header = request.headers.get("authorization", "")
-    if path == "/api/ingest":
+    # O computador da loja envia com o token; quem vê o painel usa a senha.
+    if path == "/api/ingest" or (path == "/api/photo" and request.method == "POST"):
         token = os.environ.get("INGEST_TOKEN", "")
         if len(token) < 16 or not _equal(header, f"Bearer {token}"):
             return Response(status_code=401)
@@ -176,6 +180,61 @@ def ingest(body: Ingest):
                 (body.store_id, to_iso(datetime.now(timezone.utc)), body.heartbeat_s,
                  json.dumps(body.cameras)))
     return {"ok": True, "received": len(body.events)}
+
+
+class Photo(BaseModel):
+    event_uuid: str = Field(pattern=r"^[0-9a-f-]{36}$")
+    jpeg: str = Field(max_length=300_000)  # base64
+
+
+@app.post("/api/photo")
+def save_photo(body: Photo):
+    try:
+        data = base64.b64decode(body.jpeg, validate=True)
+    except ValueError:
+        raise HTTPException(400, "foto inválida") from None
+    if not data.startswith(b"\xff\xd8"):
+        raise HTTPException(400, "não é JPEG")
+    now = datetime.now(timezone.utc)
+    keep = max(1, int(os.environ.get("PHOTO_DAYS", "7")))
+    with database() as conn:
+        conn.execute("INSERT INTO photos (event_uuid, created, jpeg) VALUES (%s,%s,%s)"
+                     " ON CONFLICT (event_uuid) DO NOTHING", (body.event_uuid, to_iso(now), data))
+        conn.execute("DELETE FROM photos WHERE created < %s", (to_iso(now - timedelta(days=keep)),))
+    return {"ok": True}
+
+
+@app.get("/api/photo/{event_uuid}")
+def photo(event_uuid: str):
+    with database() as conn:
+        row = conn.execute("SELECT jpeg FROM photos WHERE event_uuid=%s", (event_uuid,)).fetchone()
+    if not row:
+        raise HTTPException(404)
+    return Response(bytes(row["jpeg"]), media_type="image/jpeg",
+                    headers={"Cache-Control": "private, max-age=3600"})
+
+
+@app.get("/api/events")
+def day_events(date: str | None = None):
+    """Entradas e saídas de um dia de operação, da mais recente para a mais antiga."""
+    tz = os.environ.get("STORE_TIMEZONE", "America/Sao_Paulo")
+    reset = os.environ.get("DAILY_RESET_TIME", "04:00")
+    start = business_day_start(datetime.now(timezone.utc), tz, reset)
+    if date:
+        try:
+            day = datetime.strptime(date, "%Y-%m-%d")
+        except ValueError:
+            raise HTTPException(400, "data inválida") from None
+        start = start.replace(year=day.year, month=day.month, day=day.day)
+    with database() as conn:
+        rows = conn.execute(
+            "SELECT e.event_uuid, e.timestamp, e.evento, e.is_staff,"
+            " p.event_uuid IS NOT NULL AS photo FROM events e"
+            " LEFT JOIN photos p ON p.event_uuid = e.event_uuid"
+            " WHERE e.evento IN ('in','out') AND e.timestamp >= %s AND e.timestamp < %s"
+            " ORDER BY e.timestamp DESC LIMIT 500",
+            (to_iso(start), to_iso(start + timedelta(days=1)))).fetchall()
+    return {"date": start.date().isoformat(), "events": rows}
 
 
 @app.get("/api/status")

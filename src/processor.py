@@ -4,6 +4,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+import uuid
 import warnings
 from collections import deque
 from dataclasses import dataclass
@@ -24,6 +25,7 @@ warnings.filterwarnings("ignore", message=".*ByteTrack.*")
 warnings.filterwarnings("ignore", message=".*2-dimensional vectors.*")
 
 ANCHORS = {"bottom_center": sv.Position.BOTTOM_CENTER, "center": sv.Position.CENTER}
+PHOTO_WIDTH, PHOTO_QUALITY = 384, 45
 GAP_RESET_S = 4.0  # sem frames por mais que isso, as trilhas antigas não valem mais
 
 
@@ -293,7 +295,7 @@ class CameraPipeline:
         self.zone_staff: set[int] = set()  # IDs vistos numa zona de equipe
         self._tracker_since = datetime.now(timezone.utc)
         # Saídas aguardando confirmação: {id: (prazo, horário da saída, confiança)}
-        self._leaving: dict[int, tuple[float, datetime, float]] = {}
+        self._leaving: dict[int, tuple] = {}  # (prazo, horário, confiança, uuid, foto)
 
     def is_staff(self, tid: int) -> bool:
         return int(tid) in self.zone_staff or self.staff.is_staff(tid)
@@ -329,10 +331,10 @@ class CameraPipeline:
 
     def _confirm_exits(self, now: float | None = None) -> None:
         """Grava as saídas com o prazo vencido (todas, se now for None)."""
-        for tid, (deadline, when, conf) in list(self._leaving.items()):
+        for tid, (deadline, when, conf, event_uuid, _) in list(self._leaving.items()):
             if now is None or now >= deadline:
                 del self._leaving[tid]
-                self._record("out", tid, conf, when)
+                self._record("out", tid, conf, when, event_uuid)
 
     def _uniform_note(self, tid: int) -> str:
         """Quanto de cor de uniforme a trilha mostrou: explica o "- funcionário"."""
@@ -340,7 +342,9 @@ class CameraPipeline:
             return ""
         return f" [uniforme {self.staff.score(tid):.0%}]"
 
-    def _snapshot(self, image, tracked: sv.Detections, direction: str, tid: int) -> None:
+    def _snapshot(self, image, tracked: sv.Detections, direction: str, tid: int,
+                  event_uuid: str = "") -> Path | None:
+        """Foto pequena (~10 KB) da passagem: a linha e quem cruzou."""
         folder = Path("data/cruzamentos")
         try:
             folder.mkdir(parents=True, exist_ok=True)
@@ -348,32 +352,48 @@ class CameraPipeline:
             for old in folder.glob("*.jpg"):
                 if old.stat().st_mtime < limit:
                     old.unlink()
-            frame = self.annotate(image, tracked)
+            frame = image.copy()
+            if self.line:
+                a, b = self.line.a.astype(int), self.line.b.astype(int)
+                cv2.line(frame, tuple(a), tuple(b), (0, 255, 255), 2)
             for box, other in zip(tracked.xyxy, tracked.tracker_id):
                 if int(other) == tid:  # quem cruzou fica em vermelho
                     x1, y1, x2, y2 = box.astype(int)
                     cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 0, 255), 3)
+            scale = min(1.0, PHOTO_WIDTH / frame.shape[1])
+            frame = cv2.resize(frame, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
             kind = "entrada" if direction == "in" else "saida"
             who = "funcionario" if self.is_staff(tid) else "cliente"
-            name = f"{datetime.now():%d_%H-%M-%S}_{self.cam.id}_{kind}_id{tid}_{who}.jpg"
-            cv2.imwrite(str(folder / name), frame)
+            path = folder / (f"{datetime.now():%d_%H-%M-%S}_{self.cam.id}_{kind}_id{tid}_{who}"
+                             + (f"__{event_uuid}" if event_uuid else "") + ".jpg")
+            cv2.imwrite(str(path), frame, [cv2.IMWRITE_JPEG_QUALITY, PHOTO_QUALITY])
+            return path
         except Exception:  # diagnóstico nunca pode parar a contagem
             log.exception("[%s] não consegui salvar a foto da passagem", self.cam.id)
+            return None
 
-    def _record(self, direction: str, tid: int, conf: float, when: datetime | None = None) -> None:
+    def _record(self, direction: str, tid: int, conf: float, when: datetime | None = None,
+                event_uuid: str | None = None) -> None:
         staff = self.is_staff(tid)
-        self.db.insert_event(self.cam.id, direction, tid, conf, when=when, is_staff=staff)
+        self.db.insert_event(self.cam.id, direction, tid, conf, when=when, is_staff=staff,
+                             event_uuid=event_uuid)
         log.info("[%s] %s (id %d)%s%s", self.cam.id,
                  "ENTRADA" if direction == "in" else "SAÍDA", tid,
                  " - funcionário" if staff else "", self._uniform_note(tid))
 
-    def _cross(self, direction: str, tid: int, conf: float, now: float) -> None:
+    def _cross(self, direction: str, tid: int, conf: float, now: float,
+               event_uuid: str | None = None, photo: Path | None = None) -> None:
         if direction == "out" and self.counting.return_s and not self.is_staff(tid):
-            self._leaving[tid] = (now + self.counting.return_s, datetime.now(timezone.utc), conf)
-        elif direction == "in" and self._leaving.pop(tid, None):
+            self._leaving[tid] = (now + self.counting.return_s, datetime.now(timezone.utc), conf,
+                                  event_uuid, photo)
+        elif direction == "in" and tid in self._leaving:
+            # Não saiu de fato: as duas fotos não correspondem a registro nenhum.
+            for unused in (self._leaving.pop(tid)[4], photo):
+                if unused:
+                    unused.unlink(missing_ok=True)
             log.info("[%s] id %d voltou logo: não conta saída nem nova entrada", self.cam.id, tid)
         else:
-            self._record(direction, tid, conf)
+            self._record(direction, tid, conf, event_uuid=event_uuid)
 
     def _store_dwell(self, zone: DwellTracker, visits) -> None:
         for tid, duration, conf in visits:
@@ -405,9 +425,10 @@ class CameraPipeline:
                     self.db.mark_staff(self.cam.id, tid, self._tracker_since)
         if self.line:
             for direction, tid, conf in self.line.update(tracked, now):
+                event_uuid, photo = str(uuid.uuid4()), None
                 if self.counting.snapshots and image is not None:
-                    self._snapshot(image, tracked, direction, tid)
-                self._cross(direction, tid, conf, now)
+                    photo = self._snapshot(image, tracked, direction, tid, event_uuid)
+                self._cross(direction, tid, conf, now, event_uuid, photo)
         self._confirm_exits(now)
         return tracked
 

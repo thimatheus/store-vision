@@ -71,8 +71,9 @@ class Database:
 
     def insert_event(self, camera_id: str, evento: str, track_id: int, confianca: float,
                      zone_id: str | None = None, duration_s: float | None = None,
-                     when: datetime | None = None, is_staff: bool = False) -> str:
-        event_uuid = str(uuid.uuid4())
+                     when: datetime | None = None, is_staff: bool = False,
+                     event_uuid: str | None = None) -> str:
+        event_uuid = event_uuid or str(uuid.uuid4())
         values = (event_uuid, to_iso(when or datetime.now(timezone.utc)), camera_id, evento,
                   int(track_id), round(float(confianca), 4), zone_id,
                   None if duration_s is None else round(float(duration_s), 2), int(is_staff))
@@ -103,6 +104,13 @@ class Database:
                 f"SELECT {','.join(FIELDS)} FROM events WHERE cloud_synced=0 ORDER BY id LIMIT ?",
                 (limit,)).fetchall()
         return [dict(r) for r in rows]
+
+    def cloud_state(self, event_uuid: str) -> bool | None:
+        """O evento já chegou à nuvem? None se ainda não foi gravado."""
+        with self._lock:
+            row = self._conn.execute("SELECT cloud_synced FROM events WHERE event_uuid=?",
+                                     (event_uuid,)).fetchone()
+        return None if row is None else bool(row["cloud_synced"])
 
     def pending_count(self) -> int:
         with self._lock:

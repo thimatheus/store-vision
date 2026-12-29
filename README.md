@@ -259,6 +259,13 @@ Com `counting.snapshots: true`, cada passagem pela linha salva uma foto em `data
 As fotos ficam só no computador da loja e são apagadas após `snapshots_days` (2). Mostram
 pessoas: ligue para diagnosticar e desligue depois.
 
+## Fotos no painel
+
+Com `cloud.photos: true`, cada entrada e saída ganha uma foto pequena (384 px, ~10 KB) visível no
+quadro "Entradas e saídas" do painel na nuvem. A cópia do computador da loja é apagada depois que a
+nuvem confirma o recebimento. Na nuvem ficam `PHOTO_DAYS` dias (padrão 7). São imagens de clientes
+acessíveis pela internet com a senha do painel: avise na loja que há filmagem (LGPD).
+
 ## Consumo de processador
 
 Com `motion.enabled: true` (padrão), a análise roda em `target_fps` enquanto a imagem muda e

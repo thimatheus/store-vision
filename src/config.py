@@ -127,6 +127,9 @@ class CloudConfig(Strict):
     interval_s: float = Field(15, ge=5)
     heartbeat_s: float = Field(600, ge=60)
     timeout_s: float = Field(15, ge=1)
+    # Envia a foto de cada entrada/saída ao painel e apaga a cópia local depois de confirmada.
+    # São imagens de clientes saindo da loja para a internet: ligue só se quiser isso.
+    photos: bool = False
 
     @model_validator(mode="after")
     def _complete(self):

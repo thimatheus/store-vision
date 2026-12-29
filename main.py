@@ -81,8 +81,11 @@ def run(config_path: Path) -> int:
     database = Database(cfg.storage.database_path)
     detector = PersonDetector(cfg.model, threads=cores)
     readers = {c.id: RTSPStreamReader(c.id, c.source).start() for c in cameras}
+    counting = cfg.counting
+    if cfg.cloud.enabled and cfg.cloud.photos:  # para enviar, é preciso fotografar
+        counting = counting.model_copy(update={"snapshots": True})
     processor = Processor(detector,
-                          [CameraPipeline(c, cfg.counting, database, cfg.staff) for c in cameras],
+                          [CameraPipeline(c, counting, database, cfg.staff) for c in cameras],
                           readers, cfg.dashboard.debug_stream, cfg.motion)
     doors = {c.id for c in cameras if c.line}
     sync = SyncWorker(

@@ -59,6 +59,7 @@ sync:
 
 cloud:                           # painel hospedado (pasta cloud/); veja o README
   enabled: false
+  photos: false                  # true = envia a foto de cada entrada/saída ao painel
   url: "https://SEU-PROJETO.vercel.app"
   token: ""                      # o mesmo INGEST_TOKEN da hospedagem
   interval_s: 15                 # envia quando algo muda

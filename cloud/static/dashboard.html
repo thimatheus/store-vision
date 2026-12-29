@@ -21,6 +21,11 @@
   button { font:inherit; padding:4px 10px; border-radius:6px; border:1px solid var(--line); background:var(--bg); color:var(--text); cursor:pointer; }
   #streams img { max-width:100%; border-radius:8px; margin-top:8px; }
   #error { color:var(--bad); }
+  #eventbox { max-height:360px; overflow:auto; }
+  #viewer { position:fixed; inset:0; background:rgba(0,0,0,.85); display:flex; flex-direction:column;
+    align-items:center; justify-content:center; gap:10px; color:#fff; cursor:pointer; z-index:10; }
+  #viewer[hidden] { display:none; }
+  #viewer img { width:min(95vw, 768px); border-radius:8px; }
 </style>
 </head>
 <body>
@@ -44,6 +49,13 @@
 </div>
 <div class="card"><h2>Movimento por hora</h2><div style="height:260px"><canvas id="chart"></canvas></div></div>
 <div class="card" id="passchartcard" hidden><h2>Passantes por hora</h2><div style="height:220px"><canvas id="passchart"></canvas></div></div>
+<div class="card" id="eventcard" hidden>
+  <h2>Entradas e saídas <span class="muted" id="eventday"></span></h2>
+  <button id="eventtoday">Ver hoje</button>
+  <div id="eventbox"><table><thead><tr><th>Hora</th><th>Movimento</th><th>Quem</th><th>Foto</th></tr></thead>
+  <tbody id="events"></tbody></table></div>
+</div>
+<div id="viewer" hidden><img id="photo" alt="Foto da passagem"><span id="caption"></span></div>
 <div class="card scroll" id="historycard" hidden>
   <h2>Histórico por dia <span class="muted">(últimos 30 dias · clique num dia para ver por hora)</span></h2>
   <button id="reload">Atualizar histórico</button>
@@ -116,7 +128,7 @@ async function loadHistory() {
   for (const day of days) {
     const row = $('days').insertRow();
     row.style.cursor = 'pointer';
-    row.onclick = () => showDay(day);
+    row.onclick = () => { showDay(day); eventDate = day.date; loadEvents(); };
     cell(row, dayName(day.date)); cell(row, day.entries); cell(row, day.exits);
     cell(row, day.passersby || '–'); cell(row, percent(day.entries, day.passersby));
     cell(row, day.visit_s == null ? '–' : duration(day.visit_s));
@@ -130,6 +142,33 @@ async function loadHistory() {
     else cell(row, duration(c.missing_s), 'off');
   }
   $('historycard').hidden = !days.length;
+}
+let eventDate = null, lastTotals = '';   // null = hoje
+async function loadEvents() {
+  const response = await fetch('/api/events' + (eventDate ? '?date=' + eventDate : '')).catch(() => null);
+  if (!response || !response.ok) return;   // o painel local não tem essa lista
+  const { date, events } = await response.json();
+  $('eventcard').hidden = false;
+  $('eventday').textContent = dayName(date);
+  $('events').replaceChildren();
+  for (const e of events) {
+    const row = $('events').insertRow();
+    const time = new Date(e.timestamp).toLocaleTimeString('pt-BR');
+    const kind = e.evento === 'in' ? 'Entrada' : 'Saída';
+    cell(row, time); cell(row, kind, e.evento === 'in' ? 'on' : '');
+    cell(row, e.is_staff ? 'Funcionário' : 'Cliente');
+    const td = cell(row, e.photo ? '' : '–');
+    if (!e.photo) continue;
+    const button = document.createElement('button');
+    button.textContent = 'Ver';
+    button.onclick = () => {
+      $('photo').src = '/api/photo/' + e.event_uuid;
+      $('caption').textContent = `${kind} às ${time} · clique para fechar`;
+      $('viewer').hidden = false;
+    };
+    td.append(button);
+  }
+  if (!events.length) cell($('events').insertRow(), 'Nenhum registro neste dia.').colSpan = 4;
 }
 function showLink(agent) {
   if (!agent) return;   // painel local: não há envio para acompanhar
@@ -178,6 +217,9 @@ async function refresh() {
     const d = await response.json();
     $('error').textContent = '';
     showLink(d.agent);
+    // A lista só é buscada de novo quando algo mudou, para poupar o banco.
+    const totals = `${d.summary.entries}/${d.summary.exits}/${d.summary.staff_entries}`;
+    if (totals !== lastTotals) { lastTotals = totals; loadEvents(); }
     period = (d.refresh_s || 3) * 1000;
     $('store').textContent = d.store_id;
     $('in').textContent = d.summary.entries;
@@ -270,6 +312,8 @@ async function loop() {
 }
 refresh().then(() => setTimeout(loop, period));
 $('reload').onclick = loadHistory;
+$('eventtoday').onclick = () => { eventDate = null; loadEvents(); };
+$('viewer').onclick = () => { $('viewer').hidden = true; $('photo').removeAttribute('src'); };
 loadHistory();
 document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
 </script>

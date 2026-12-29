@@ -666,3 +666,39 @@ def test_a_missed_exit_does_not_stretch_later_visits():
     crossings = [("in", at(10, 7)),                        # a saída deste se perdeu
                  ("in", at(10, 41)), ("out", at(10, 44))]
     assert average_visit(crossings) == {"avg_s": 180, "visits": 1}
+
+
+def test_photo_is_deleted_locally_only_after_the_cloud_confirms(tmp_path):
+    from src.config import CloudConfig
+    from src.sync_worker import CloudWorker
+
+    db = Database(tmp_path / "s.db")
+    sent = db.insert_event("entrada", "in", 1, 0.9)
+    waiting = "11111111-1111-1111-1111-111111111111"   # saída ainda não gravada
+    paths = []
+    for event_uuid in (sent, waiting):
+        paths.append(tmp_path / f"x__{event_uuid}.jpg")
+        paths[-1].write_bytes(b"\xff\xd8foto")
+    status = [200]
+    worker = CloudWorker(CloudConfig(enabled=True, url="https://x", token="t", photos=True),
+                         "loja", db, lambda: [])
+    client = httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(status[0])))
+    assert worker.push_photos(client, folder=tmp_path) == 0      # evento ainda não subiu
+    db.mark_synced(db.fetch_cloud_unsynced(10), "cloud_synced")
+    status[0] = 500
+    with pytest.raises(RuntimeError):
+        worker.push_photos(client, folder=tmp_path)
+    assert all(p.exists() for p in paths)
+    status[0] = 200
+    assert worker.push_photos(client, folder=tmp_path) == 1
+    assert not paths[0].exists() and paths[1].exists()
+
+
+def test_cancelled_exit_drops_its_photos(tmp_path):
+    cam = CameraConfig(id="entrada", url="x://y")
+    pipe = CameraPipeline(cam, CountingConfig(), Database(tmp_path / "s.db"))
+    out, back = tmp_path / "a.jpg", tmp_path / "b.jpg"
+    out.write_bytes(b"x"), back.write_bytes(b"x")
+    pipe._cross("out", 1, 0.9, 0.0, "u1", out)
+    pipe._cross("in", 1, 0.9, 5.0, "u2", back)
+    assert not out.exists() and not back.exists()
