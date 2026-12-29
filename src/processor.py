@@ -250,27 +250,35 @@ def uniform_fraction(image, box, cfg: StaffConfig) -> float | None:
 
 
 class StaffClassifier:
-    """Decide por trilha, usando a mediana dos últimos frames (um frame só engana)."""
+    """Decide por trilha, usando a mediana dos últimos frames (um frame só engana).
+
+    Onde há linha, valem os frames do lado de dentro da loja: do lado de fora o reflexo do
+    vidro apaga a cor, e quem entra seria julgado justamente por esses frames.
+    """
 
     def __init__(self, cfg: StaffConfig):
         self.cfg = cfg
         self._scores: dict[int, deque[float]] = {}
+        self._inside: dict[int, deque[float]] = {}
         self._seen: dict[int, float] = {}
 
-    def update(self, image, detections: sv.Detections, now: float) -> None:
+    def update(self, image, detections: sv.Detections, now: float, inside=None) -> None:
         if not self.cfg.enabled or image is None or detections.tracker_id is None:
             return
-        for box, tid in zip(detections.xyxy, detections.tracker_id):
+        for i, (box, tid) in enumerate(zip(detections.xyxy, detections.tracker_id)):
             score = uniform_fraction(image, box, self.cfg)
             if score is None:
                 continue
             self._scores.setdefault(int(tid), deque(maxlen=25)).append(score)
+            if inside is not None and inside[i]:
+                self._inside.setdefault(int(tid), deque(maxlen=25)).append(score)
             self._seen[int(tid)] = now
         for tid in [t for t, seen in self._seen.items() if now - seen > 60]:
             del self._seen[tid], self._scores[tid]
+            self._inside.pop(tid, None)
 
     def score(self, tid: int) -> float:
-        scores = self._scores.get(int(tid))
+        scores = self._inside.get(int(tid)) or self._scores.get(int(tid))
         return float(np.median(scores)) if scores else 0.0
 
     def is_staff(self, tid: int) -> bool:
@@ -408,7 +416,11 @@ class CameraPipeline:
             self._reset(size)
         self._last_frame_at = now
         tracked = self.tracker.update_with_detections(detections)
-        self.staff.update(image, tracked, now)
+        inside = None
+        if self.line and len(tracked):
+            points = tracked.get_anchors_coordinates(self.line.anchor)
+            inside = (points - self.line.a) @ self.line.normal > 0
+        self.staff.update(image, tracked, now, inside)
         # Zonas antes da linha: quem está na zona de equipe já cruza como funcionário.
         for zone in self.zones:
             occupied, lasted = zone.occupied, zone.current_s

@@ -17,7 +17,7 @@ from src.camera_stream import RTSPStreamReader, mask_url
 from src.config import (CameraConfig, CloudConfig, CountingConfig, LineConfig, StaffConfig, SyncConfig,
                         ZoneConfig, load_config, save_geometry)
 from src.database import Database
-from src.processor import CameraPipeline, DwellTracker, LineCounter
+from src.processor import StaffClassifier, CameraPipeline, DwellTracker, LineCounter
 from src.sync_worker import CloudWorker, SyncWorker
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -719,3 +719,16 @@ def test_old_photos_are_linked_to_their_records(tmp_path):
     (linked,) = tmp_path.glob("*__*.jpg")
     assert linked.stem.endswith(wanted) and cv2.imread(str(linked)).shape[1] == 384
     assert match(tmp_path, db) == (0, 1)  # rodar de novo não duplica
+
+
+def test_uniform_is_judged_by_the_frames_inside_the_store():
+    staff = StaffClassifier(StaffConfig(enabled=True))
+    washed = np.full((200, 200, 3), 200, np.uint8)          # reflexo do vidro
+    purple = np.full((200, 200, 3), (160, 40, 100), np.uint8)
+    person = sv.Detections(xyxy=np.array([[50., 20, 150, 180]]), tracker_id=np.array([1]))
+    for i in range(20):
+        staff.update(washed, person, i * 0.1, np.array([False]))
+    assert not staff.is_staff(1)
+    for i in range(2):
+        staff.update(purple, person, 2 + i * 0.1, np.array([True]))
+    assert staff.is_staff(1)
