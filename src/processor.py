@@ -7,6 +7,7 @@ import time
 import warnings
 from collections import deque
 from dataclasses import dataclass
+from pathlib import Path
 from datetime import datetime, timezone
 
 import cv2
@@ -333,12 +334,38 @@ class CameraPipeline:
                 del self._leaving[tid]
                 self._record("out", tid, conf, when)
 
+    def _uniform_note(self, tid: int) -> str:
+        """Quanto de cor de uniforme a trilha mostrou: explica o "- funcionário"."""
+        if not self.staff_cfg.enabled:
+            return ""
+        return f" [uniforme {self.staff.score(tid):.0%}]"
+
+    def _snapshot(self, image, tracked: sv.Detections, direction: str, tid: int) -> None:
+        folder = Path("data/cruzamentos")
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            limit = time.time() - self.counting.snapshots_days * 86400
+            for old in folder.glob("*.jpg"):
+                if old.stat().st_mtime < limit:
+                    old.unlink()
+            frame = self.annotate(image, tracked)
+            for box, other in zip(tracked.xyxy, tracked.tracker_id):
+                if int(other) == tid:  # quem cruzou fica em vermelho
+                    x1, y1, x2, y2 = box.astype(int)
+                    cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 0, 255), 3)
+            kind = "entrada" if direction == "in" else "saida"
+            who = "funcionario" if self.is_staff(tid) else "cliente"
+            name = f"{datetime.now():%d_%H-%M-%S}_{self.cam.id}_{kind}_id{tid}_{who}.jpg"
+            cv2.imwrite(str(folder / name), frame)
+        except Exception:  # diagnóstico nunca pode parar a contagem
+            log.exception("[%s] não consegui salvar a foto da passagem", self.cam.id)
+
     def _record(self, direction: str, tid: int, conf: float, when: datetime | None = None) -> None:
         staff = self.is_staff(tid)
         self.db.insert_event(self.cam.id, direction, tid, conf, when=when, is_staff=staff)
-        log.info("[%s] %s (id %d)%s", self.cam.id,
+        log.info("[%s] %s (id %d)%s%s", self.cam.id,
                  "ENTRADA" if direction == "in" else "SAÍDA", tid,
-                 " - funcionário" if staff else "")
+                 " - funcionário" if staff else "", self._uniform_note(tid))
 
     def _cross(self, direction: str, tid: int, conf: float, now: float) -> None:
         if direction == "out" and self.counting.return_s and not self.is_staff(tid):
@@ -378,6 +405,8 @@ class CameraPipeline:
                     self.db.mark_staff(self.cam.id, tid, self._tracker_since)
         if self.line:
             for direction, tid, conf in self.line.update(tracked, now):
+                if self.counting.snapshots and image is not None:
+                    self._snapshot(image, tracked, direction, tid)
                 self._cross(direction, tid, conf, now)
         self._confirm_exits(now)
         return tracked

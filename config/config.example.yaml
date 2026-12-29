@@ -36,6 +36,7 @@ counting:
   min_frames: 2                  # frames seguidos do outro lado para contar
   cooldown_s: 0                  # deixe 0: acima disso perde quem sai e volta logo
   return_s: 20                  # saída só vale se a pessoa não voltar nesse prazo (s)
+  snapshots: false               # true = foto de cada passagem em data/cruzamentos (diagnóstico)
 
 staff:                           # funcionários não entram na contagem
   enabled: true

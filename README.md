@@ -252,6 +252,13 @@ pausado; laranja: reiniciando) e permite abrir o painel, **Enviar ao hook** (man
 ver o registro, pausar, reiniciar ou
 encerrar. Para voltar depois de encerrar: `scripts\iniciar.ps1`.
 
+## Conferir a contagem com fotos
+
+Com `counting.snapshots: true`, cada passagem pela linha salva uma foto em `data/cruzamentos`
+(quem cruzou fica em vermelho; o nome traz hora, sentido e se foi tratado como funcionário).
+As fotos ficam só no computador da loja e são apagadas após `snapshots_days` (2). Mostram
+pessoas: ligue para diagnosticar e desligue depois.
+
 ## Consumo de processador
 
 Com `motion.enabled: true` (padrão), a análise roda em `target_fps` enquanto a imagem muda e

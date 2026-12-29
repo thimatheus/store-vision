@@ -80,6 +80,10 @@ class CountingConfig(Strict):
     # A saída só vale se o mesmo ID não voltar nesse prazo: quem fica junto da porta, ou é
     # encoberto por um móvel, não vira uma saída seguida de nova entrada. 0 desliga.
     return_s: float = Field(20.0, ge=0, le=300)
+    # Diagnóstico: guarda uma foto de cada passagem pela linha em data/cruzamentos.
+    # São imagens de pessoas: ligue só para conferir e apague depois.
+    snapshots: bool = False
+    snapshots_days: int = Field(2, ge=1, le=30)
 
 
 class StaffConfig(Strict):

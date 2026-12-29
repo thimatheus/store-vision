@@ -645,3 +645,15 @@ def test_manual_send_posts_today_without_touching_the_schedule(tmp_path):
     assert "401" in send_now(tmp_path, httpx.MockTransport(lambda r: httpx.Response(401)), now)
     config.write_text('cameras:\n  - {id: entrada, url: "x://y"}\n', encoding="utf-8")
     assert send_now(tmp_path).startswith("Envio desligado")
+
+
+def test_crossing_snapshot_is_saved_only_when_asked(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    cam = CameraConfig(id="entrada", url="x://y")
+    pipe = CameraPipeline(cam, CountingConfig(snapshots=True), Database(tmp_path / "s.db"))
+    person = sv.Detections(xyxy=np.array([[10., 10, 60, 120]]), confidence=np.array([0.9]),
+                           class_id=np.array([0]), tracker_id=np.array([7]))
+    pipe._snapshot(np.full((180, 320, 3), 120, np.uint8), person, "out", 7)
+    (photo,) = (tmp_path / "data" / "cruzamentos").glob("*.jpg")
+    assert photo.name.endswith("_entrada_saida_id7_cliente.jpg")
+    assert CountingConfig().snapshots is False
