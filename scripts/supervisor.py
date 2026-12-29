@@ -95,6 +95,35 @@ def panel_url() -> str | None:
         return None
 
 
+def webhook_enabled() -> bool:
+    try:
+        import yaml
+
+        config = yaml.safe_load((ROOT / "config" / "config.yaml").read_text(encoding="utf-8-sig"))
+        sync = config.get("sync") or {}
+        return bool(sync.get("enabled")) and sync.get("format") == "report"
+    except Exception:
+        return False
+
+
+def send_to_hook(notify) -> None:
+    """Envia o relatório do dia agora, sem travar o menu, e avisa o resultado."""
+    def work() -> None:
+        sys.path.insert(0, str(ROOT))
+        try:
+            from src.report import send_now
+
+            message = send_now(ROOT)
+        except Exception as exc:
+            message = f"Falhou: {type(exc).__name__}: {exc}"[:200]
+        CONSOLE.parent.mkdir(parents=True, exist_ok=True)
+        with open(CONSOLE, "a", encoding="utf-8") as out:
+            out.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} envio manual ao hook: {message}\n")
+        notify(message)
+
+    threading.Thread(target=work, daemon=True).start()
+
+
 def icon_image(state: str):
     from PIL import Image, ImageDraw
 
@@ -119,6 +148,9 @@ def run_with_icon(supervisor: Supervisor) -> None:
         pystray.MenuItem(lambda item: title(), None, enabled=False),
         pystray.MenuItem("Abrir painel", lambda: webbrowser.open(url), default=True,
                          visible=bool(url)),
+        pystray.MenuItem("Enviar ao hook",
+                         lambda: send_to_hook(lambda text: icon.notify(text, "store-vision")),
+                         visible=lambda item: webhook_enabled()),
         pystray.MenuItem("Ver registro", lambda: os.startfile(CONSOLE)),
         pystray.MenuItem("Pausar", supervisor.pause, visible=lambda item: not supervisor.paused),
         pystray.MenuItem("Retomar", supervisor.resume, visible=lambda item: supervisor.paused),

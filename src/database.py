@@ -138,6 +138,12 @@ class Database:
                 self._conn.execute('INSERT OR REPLACE INTO coverage (start, "end") VALUES (?,?)',
                                    (to_iso(now), to_iso(now)))
 
+    def last_coverage(self) -> datetime | None:
+        """Último instante em que houve coleta registrada."""
+        with self._lock:
+            row = self._conn.execute('SELECT MAX("end") AS last FROM coverage').fetchone()
+        return from_iso(row["last"]) if row["last"] else None
+
     def fetch_coverage_unsent(self, limit: int = 500) -> list[dict]:
         with self._lock:
             rows = self._conn.execute(

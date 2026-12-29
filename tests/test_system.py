@@ -614,3 +614,34 @@ def test_daily_report_is_sent_at_the_chosen_times(tmp_path):
     final = bodies[-1]
     assert (final["data"], final["fechamento"], final["entrantes"]) == ("2026-01-05", True, 2)
     assert db.fetch_unsynced(10) == []
+
+
+def test_manual_send_posts_today_without_touching_the_schedule(tmp_path):
+    from src.report import send_now
+
+    (tmp_path / "config").mkdir()
+    config = tmp_path / "config" / "config.yaml"
+    config.write_text(
+        'sync: {enabled: true, format: report, url: "http://x/w", token: abc}\n'
+        'cameras:\n  - {id: entrada, url: "x://y"}\n', encoding="utf-8")
+    tz = ZoneInfo("America/Sao_Paulo")
+    now = datetime(2026, 1, 5, 14, 30, tzinfo=tz)
+    db = Database(tmp_path / "data" / "store.db")
+    db.insert_event("entrada", "in", 1, 0.9, when=now - timedelta(hours=1))
+    db.touch_coverage(now)
+    seen = []
+
+    def handler(request):
+        seen.append((request.headers["authorization"], json.loads(request.content)))
+        return httpx.Response(200)
+
+    transport = httpx.MockTransport(handler)
+    assert send_now(tmp_path, transport, now).startswith("Enviado: 1 entradas")
+    token, body = seen[-1]
+    assert token == "Bearer abc" and not body["fechamento"] and body["cameras_offline"] == []
+    send_now(tmp_path, transport, now.replace(hour=23))
+    assert seen[-1][1]["fechamento"] and seen[-1][1]["cameras_offline"] == ["entrada"]
+    assert db.get_meta("report_sent") is None and len(db.fetch_unsynced(10)) == 1
+    assert "401" in send_now(tmp_path, httpx.MockTransport(lambda r: httpx.Response(401)), now)
+    config.write_text('cameras:\n  - {id: entrada, url: "x://y"}\n', encoding="utf-8")
+    assert send_now(tmp_path).startswith("Envio desligado")

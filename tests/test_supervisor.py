@@ -91,5 +91,5 @@ def test_icon_menu_is_built_and_follows_the_supervisor(monkeypatch):
     supervisor.run = lambda: supervisor._set("pausado")
     module.run_with_icon(supervisor)
     assert Icon.stopped and titles[-1] == "store-vision: pausado"
-    assert [i.text for i in items[1:]] == ["Abrir painel", "Ver registro", "Pausar", "Retomar",
+    assert [i.text for i in items[1:]] == ["Abrir painel", "Enviar ao hook", "Ver registro", "Pausar", "Retomar",
                                            "Reiniciar", "Encerrar"]
