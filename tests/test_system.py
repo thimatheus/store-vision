@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import httpx
+import cv2
 import numpy as np
 import pytest
 import supervision as sv
@@ -702,3 +703,19 @@ def test_cancelled_exit_drops_its_photos(tmp_path):
     pipe._cross("out", 1, 0.9, 0.0, "u1", out)
     pipe._cross("in", 1, 0.9, 5.0, "u2", back)
     assert not out.exists() and not back.exists()
+
+
+def test_old_photos_are_linked_to_their_records(tmp_path):
+    from tools.enviar_fotos_antigas import match
+
+    db = Database(tmp_path / "s.db")
+    moment = datetime.now().astimezone().replace(microsecond=0)
+    wanted = db.insert_event("porta_1", "out", 223, 0.9, when=moment + timedelta(seconds=1))
+    name = f"{moment:%d_%H-%M-%S}_porta_1_saida_id223_funcionario.jpg"
+    image = np.full((360, 640, 3), 100, np.uint8)
+    cv2.imwrite(str(tmp_path / name), image)
+    cv2.imwrite(str(tmp_path / name.replace("id223", "id999")), image)  # sem registro
+    assert match(tmp_path, db) == (1, 1)
+    (linked,) = tmp_path.glob("*__*.jpg")
+    assert linked.stem.endswith(wanted) and cv2.imread(str(linked)).shape[1] == 384
+    assert match(tmp_path, db) == (0, 1)  # rodar de novo não duplica

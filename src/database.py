@@ -199,6 +199,14 @@ class Database:
                 "WHERE timestamp >= ? AND timestamp < ?", span).fetchall()
         return events, adjustments
 
+    def events_of(self, camera_id: str, evento: str, track_id: int,
+                  start: datetime, end: datetime) -> list:
+        with self._lock:
+            return self._conn.execute(
+                "SELECT event_uuid, timestamp FROM events WHERE camera_id=? AND evento=? "
+                "AND track_id=? AND timestamp >= ? AND timestamp <= ?",
+                (camera_id, evento, track_id, to_iso(start), to_iso(end))).fetchall()
+
     def mark_synced_before(self, moment: datetime) -> None:
         with self._lock, self._conn:
             self._conn.execute("UPDATE events SET synced=1 WHERE synced=0 AND timestamp < ?",

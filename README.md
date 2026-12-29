@@ -266,6 +266,9 @@ quadro "Entradas e saídas" do painel na nuvem. A cópia do computador da loja �
 nuvem confirma o recebimento. Na nuvem ficam `PHOTO_DAYS` dias (padrão 7). São imagens de clientes
 acessíveis pela internet com a senha do painel: avise na loja que há filmagem (LGPD).
 
+Fotos salvas antes de `cloud.photos` ser ligado podem ser aproveitadas: rode uma vez
+`python tools/enviar_fotos_antigas.py` e o sistema as envia.
+
 ## Consumo de processador
 
 Com `motion.enabled: true` (padrão), a análise roda em `target_fps` enquanto a imagem muda e
