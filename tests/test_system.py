@@ -657,3 +657,12 @@ def test_crossing_snapshot_is_saved_only_when_asked(tmp_path, monkeypatch):
     (photo,) = (tmp_path / "data" / "cruzamentos").glob("*.jpg")
     assert photo.name.endswith("_entrada_saida_id7_cliente.jpg")
     assert CountingConfig().snapshots is False
+
+
+def test_a_missed_exit_does_not_stretch_later_visits():
+    from cloud.summary import average_visit
+
+    at = lambda hour, minute: datetime(2026, 1, 5, hour, minute)
+    crossings = [("in", at(10, 7)),                        # a saída deste se perdeu
+                 ("in", at(10, 41)), ("out", at(10, 44))]
+    assert average_visit(crossings) == {"avg_s": 180, "visits": 1}

@@ -54,9 +54,11 @@ MAX_VISIT_S = 3 * 3600  # acima disso, o mais provável é uma saída não conta
 
 
 def average_visit(crossings: list[tuple[str, datetime]]) -> dict | None:
-    """Tempo médio na loja, estimado: a primeira entrada em aberto casa com a próxima saída.
+    """Tempo médio na loja, estimado: cada saída casa com a entrada em aberto mais recente.
 
-    Sem reconhecer ninguém, não se sabe quem saiu; a média, porém, quase não depende disso.
+    Sem reconhecer ninguém, não se sabe quem saiu; com as contagens completas a média não
+    depende disso. Quando uma saída se perde, casar com a mais recente evita que a entrada
+    que sobrou estique todas as visitas seguintes.
     """
     waiting: list[datetime] = []
     stays = []
@@ -64,10 +66,8 @@ def average_visit(crossings: list[tuple[str, datetime]]) -> dict | None:
         if direction == "in":
             waiting.append(moment)
             continue
-        while waiting and (moment - waiting[0]).total_seconds() > MAX_VISIT_S:
-            waiting.pop(0)
-        if waiting:
-            stays.append((moment - waiting.pop(0)).total_seconds())
+        if waiting and (moment - waiting[-1]).total_seconds() <= MAX_VISIT_S:
+            stays.append((moment - waiting.pop()).total_seconds())
     return {"avg_s": round(sum(stays) / len(stays)), "visits": len(stays)} if stays else None
 
 
